@@ -1,0 +1,620 @@
+// Package desktop provides accessibility snapshot capture, Set-of-Marks rendering,
+// and guarded batched input execution for desktop GUI automation.
+package desktop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/duq-ecosystem/cua"
+)
+
+const (
+	// DefaultMaxEdge is the default maximum width or height in pixels when scaling screenshots.
+	DefaultMaxEdge = 1280
+
+	// DefaultJPEGQuality is the default JPEG encoding quality for visual snapshots.
+	DefaultJPEGQuality = 80
+
+	// DefaultDriftThresholdPx is the default Euclidean pointer drift threshold in pixels
+	// beyond which CursorDriftGuard treats cursor movement as physical human takeover.
+	DefaultDriftThresholdPx = 12
+
+	maxCachedSnapshots = 32
+	defaultSettleWait  = 150 * time.Millisecond
+	maxSettleWait      = 30 * time.Second
+)
+
+// ErrNoDisplay indicates that no active graphical display session is available.
+var ErrNoDisplay = errors.New("cua/desktop: no active graphical display")
+
+// MarkRenderer encodes a screenshot image into JPEG bytes, optionally downscaling to
+// maxEdge and drawing Set-of-Marks overlays for elems. Callers may replace it to
+// customize visual annotation rendering.
+var MarkRenderer func(src image.Image, elems []cua.Element, maxEdge, quality int) (jpegBytes []byte, w, h int, err error) = defaultRenderMarks
+
+// Window describes a top-level graphical window on the desktop.
+type Window struct {
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
+	App     string   `json:"app,omitempty"`
+	Focused bool     `json:"focused,omitempty"`
+	Monitor int      `json:"monitor,omitempty"`
+	Bounds  cua.Rect `json:"bounds"`
+}
+
+// SnapshotOptions configures desktop accessibility and visual capture.
+type SnapshotOptions struct {
+	WindowID string
+	Vision   bool
+	Marks    bool
+	Crop     *cua.Rect
+	MaxEdge  int
+}
+
+// Driver captures desktop snapshots and executes batched UI actions.
+type Driver interface {
+	Windows(ctx context.Context) ([]Window, error)
+	FocusWindow(ctx context.Context, id string) error
+	Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapshot, error)
+	Act(ctx context.Context, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error)
+	CursorPos() (x, y int, ok bool)
+	Close() error
+}
+
+// Open initializes a platform desktop driver using stateDir for any persistent backend
+// state and env for environment variable lookups (defaulting to os.LookupEnv if nil).
+func Open(stateDir string, env func(string) (string, bool)) (Driver, error) {
+	if env == nil {
+		env = os.LookupEnv
+	}
+	b, err := openPlatformBackend(stateDir, env)
+	if err != nil {
+		return nil, err
+	}
+	return newDriver(b), nil
+}
+
+// CursorDriftGuard detects unexpected physical pointer movement between automated steps
+// so an action batch yields cleanly when a human moves the mouse.
+type CursorDriftGuard struct {
+	mu          sync.Mutex
+	cursorFn    func() (int, int, bool)
+	thresholdPx int
+	lastX       int
+	lastY       int
+	hasBaseline bool
+}
+
+// NewCursorDriftGuard creates a thread-safe CursorDriftGuard sampling pointer position
+// via cursorFn. Non-positive thresholdPx values default to DefaultDriftThresholdPx.
+func NewCursorDriftGuard(cursorFn func() (int, int, bool), thresholdPx int) *CursorDriftGuard {
+	if thresholdPx <= 0 {
+		thresholdPx = DefaultDriftThresholdPx
+	}
+	return &CursorDriftGuard{
+		cursorFn:    cursorFn,
+		thresholdPx: thresholdPx,
+	}
+}
+
+// Record stores (x, y) as the latest expected pointer coordinates.
+func (g *CursorDriftGuard) Record(x, y int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.lastX = x
+	g.lastY = y
+	g.hasBaseline = true
+}
+
+// SeedFromCursor samples the current pointer position and records it as the baseline
+// when available.
+func (g *CursorDriftGuard) SeedFromCursor() {
+	if g.cursorFn == nil {
+		return
+	}
+	cx, cy, ok := g.cursorFn()
+	if !ok {
+		return
+	}
+	g.Record(cx, cy)
+}
+
+// Reset clears any recorded baseline pointer position.
+func (g *CursorDriftGuard) Reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.lastX = 0
+	g.lastY = 0
+	g.hasBaseline = false
+}
+
+// ShouldInterrupt samples the current cursor position and reports whether it moved
+// farther than the configured Euclidean threshold from the last recorded position.
+func (g *CursorDriftGuard) ShouldInterrupt() (reason string, stop bool) {
+	g.mu.Lock()
+	hasBaseline := g.hasBaseline
+	lastX := g.lastX
+	lastY := g.lastY
+	threshold := g.thresholdPx
+	cursorFn := g.cursorFn
+	g.mu.Unlock()
+
+	if !hasBaseline || cursorFn == nil {
+		return "", false
+	}
+	cx, cy, ok := cursorFn()
+	if !ok {
+		return "", false
+	}
+	dx := cx - lastX
+	dy := cy - lastY
+	if dx*dx+dy*dy > threshold*threshold {
+		return "physical mouse moved", true
+	}
+	return "", false
+}
+
+// WrapHooks returns a copy of h that preserves OnStep and checks h.ShouldInterrupt
+// before checking the guard's ShouldInterrupt.
+func (g *CursorDriftGuard) WrapHooks(h cua.Hooks) cua.Hooks {
+	return cua.Hooks{
+		OnStep: h.OnStep,
+		ShouldInterrupt: func() (string, bool) {
+			if h.ShouldInterrupt != nil {
+				if reason, stop := h.ShouldInterrupt(); stop {
+					return reason, true
+				}
+			}
+			return g.ShouldInterrupt()
+		},
+	}
+}
+
+type mouseButton int
+
+const (
+	mouseLeft mouseButton = iota + 1
+	mouseMiddle
+	mouseRight
+)
+
+type rawElement struct {
+	Role   string
+	Name   string
+	Value  string
+	States []string
+	Bounds cua.Rect
+	Verify func(ctx context.Context) (cua.Rect, bool)
+}
+
+type platformBackend interface {
+	Windows(ctx context.Context) ([]Window, error)
+	FocusWindow(ctx context.Context, id string) error
+	Elements(ctx context.Context, windowID string) ([]rawElement, error)
+	CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (img image.Image, originX, originY int, err error)
+	MoveMouse(ctx context.Context, x, y int) error
+	ClickMouse(ctx context.Context, x, y int, button mouseButton, count int) error
+	DragMouse(ctx context.Context, fromX, fromY, toX, toY int) error
+	ScrollMouse(ctx context.Context, x, y, deltaX, deltaY int) error
+	TypeText(ctx context.Context, text string) error
+	PressKey(ctx context.Context, key string) error
+	CursorPos() (x, y int, ok bool)
+	Close() error
+}
+
+type cachedSnapshot struct {
+	id       string
+	windowID string
+	elements map[string]rawElement
+}
+
+type driver struct {
+	backend platformBackend
+
+	mu     sync.Mutex
+	nextID uint64
+	order  []string
+	snaps  map[string]*cachedSnapshot
+}
+
+func newDriver(b platformBackend) *driver {
+	return &driver{
+		backend: b,
+		snaps:   make(map[string]*cachedSnapshot),
+	}
+}
+
+func (d *driver) Windows(ctx context.Context) ([]Window, error) {
+	return d.backend.Windows(ctx)
+}
+
+func (d *driver) FocusWindow(ctx context.Context, id string) error {
+	return d.backend.FocusWindow(ctx, id)
+}
+
+func (d *driver) CursorPos() (int, int, bool) {
+	return d.backend.CursorPos()
+}
+
+func (d *driver) Close() error {
+	return d.backend.Close()
+}
+
+func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapshot, error) {
+	rawElems, err := d.backend.Elements(ctx, opts.WindowID)
+	if err != nil {
+		return cua.Snapshot{}, err
+	}
+
+	hasCrop := opts.Crop != nil && opts.Crop.W > 0 && opts.Crop.H > 0
+	var filtered []rawElement
+	if hasCrop {
+		filtered = make([]rawElement, 0, len(rawElems))
+		for _, raw := range rawElems {
+			if rectsIntersect(raw.Bounds, *opts.Crop) {
+				filtered = append(filtered, raw)
+			}
+		}
+	} else {
+		filtered = rawElems
+	}
+
+	title := d.bestEffortTitle(ctx, opts.WindowID)
+
+	elems := make([]cua.Element, len(filtered))
+	cachedMap := make(map[string]rawElement, len(filtered))
+	for i, raw := range filtered {
+		ref := fmt.Sprintf("e%d", i+1)
+		elems[i] = cua.Element{
+			Ref:    ref,
+			Role:   raw.Role,
+			Name:   raw.Name,
+			Value:  raw.Value,
+			States: append([]string(nil), raw.States...),
+			Bounds: raw.Bounds,
+		}
+		cachedMap[ref] = raw
+	}
+
+	snap := cua.Snapshot{
+		Title:    title,
+		Elements: elems,
+	}
+
+	if opts.Vision {
+		img, originX, originY, err := d.backend.CaptureImage(ctx, opts.Crop, opts.WindowID)
+		if err != nil {
+			return cua.Snapshot{}, err
+		}
+		var markElems []cua.Element
+		if opts.Marks {
+			markElems = make([]cua.Element, len(elems))
+			for i, el := range elems {
+				el.Bounds.X -= originX
+				el.Bounds.Y -= originY
+				markElems[i] = el
+			}
+		}
+		maxEdge := opts.MaxEdge
+		if maxEdge <= 0 {
+			maxEdge = DefaultMaxEdge
+		}
+		renderer := MarkRenderer
+		if renderer == nil {
+			renderer = defaultRenderMarks
+		}
+		jpegBytes, w, h, err := renderer(img, markElems, maxEdge, DefaultJPEGQuality)
+		if err != nil {
+			return cua.Snapshot{}, err
+		}
+		snap.JPEG = jpegBytes
+		snap.Width = w
+		snap.Height = h
+	}
+
+	snap.ID = d.storeSnapshot(opts.WindowID, cachedMap)
+	return snap, nil
+}
+
+func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error) {
+	drift := NewCursorDriftGuard(d.CursorPos, DefaultDriftThresholdPx)
+	drift.SeedFromCursor()
+	effectiveHooks := drift.WrapHooks(hooks)
+
+	var snap *cachedSnapshot
+	var targetWindowID string
+	if snapshotID != "" {
+		var ok bool
+		snap, ok = d.lookupSnapshot(snapshotID)
+		if !ok {
+			fresh, snapErr := d.Snapshot(ctx, SnapshotOptions{Vision: vision, Marks: vision})
+			err := fmt.Errorf("cua/desktop: unknown snapshot %q", snapshotID)
+			if snapErr != nil {
+				return cua.ActResult{Completed: 0}, errors.Join(err, snapErr)
+			}
+			return cua.ActResult{Completed: 0, Snapshot: fresh}, err
+		}
+		targetWindowID = snap.windowID
+	} else {
+		snap = d.latestSnapshot()
+		if snap != nil {
+			targetWindowID = snap.windowID
+		}
+	}
+
+	freshOpts := SnapshotOptions{
+		WindowID: targetWindowID,
+		Vision:   vision,
+		Marks:    vision,
+	}
+
+	for i, step := range steps {
+		if err := ctx.Err(); err != nil {
+			fresh, _ := d.Snapshot(ctx, freshOpts)
+			return cua.ActResult{Completed: i, Snapshot: fresh}, err
+		}
+
+		if effectiveHooks.ShouldInterrupt != nil {
+			if reason, stop := effectiveHooks.ShouldInterrupt(); stop {
+				fresh, snapErr := d.Snapshot(ctx, freshOpts)
+				if snapErr != nil {
+					return cua.ActResult{
+						Completed:       i,
+						Interrupted:     true,
+						InterruptReason: reason,
+					}, snapErr
+				}
+				return cua.ActResult{
+					Completed:       i,
+					Interrupted:     true,
+					InterruptReason: reason,
+					Snapshot:        fresh,
+				}, nil
+			}
+		}
+
+		ref := strings.TrimPrefix(step.Ref, "@")
+		var bounds cua.Rect
+		var boundsPtr *cua.Rect
+		if ref != "" {
+			if snap == nil {
+				fresh, _ := d.Snapshot(ctx, freshOpts)
+				return cua.ActResult{Completed: i, Snapshot: fresh}, fmt.Errorf("cua/desktop: element @%s not found (no cached snapshot)", ref)
+			}
+			tracked, ok := snap.elements[ref]
+			if !ok {
+				fresh, _ := d.Snapshot(ctx, freshOpts)
+				return cua.ActResult{Completed: i, Snapshot: fresh}, fmt.Errorf("cua/desktop: element @%s not found in snapshot %s", ref, snap.id)
+			}
+			bounds = tracked.Bounds
+			if tracked.Verify != nil {
+				liveBounds, alive := tracked.Verify(ctx)
+				if !alive {
+					fresh, _ := d.Snapshot(ctx, freshOpts)
+					return cua.ActResult{Completed: i, Snapshot: fresh}, fmt.Errorf("cua/desktop: element @%s is stale or no longer present", ref)
+				}
+				bounds = liveBounds
+			}
+			b := bounds
+			boundsPtr = &b
+		}
+
+		tx, ty := step.X, step.Y
+		if ref != "" {
+			tx = bounds.X + bounds.W/2
+			ty = bounds.Y + bounds.H/2
+		}
+		hasTarget := ref != "" || step.X != 0 || step.Y != 0
+		if boundsPtr == nil && isPositionalStep(step, hasTarget) {
+			b := cua.Rect{X: tx, Y: ty, W: 1, H: 1}
+			boundsPtr = &b
+		}
+
+		if effectiveHooks.OnStep != nil {
+			effectiveHooks.OnStep(i, step, boundsPtr)
+		}
+
+		if err := d.execStep(ctx, step, tx, ty, hasTarget, drift); err != nil {
+			fresh, _ := d.Snapshot(ctx, freshOpts)
+			return cua.ActResult{Completed: i, Snapshot: fresh}, err
+		}
+	}
+
+	fresh, err := d.Snapshot(ctx, freshOpts)
+	if err != nil {
+		return cua.ActResult{Completed: len(steps)}, err
+	}
+	return cua.ActResult{
+		Completed: len(steps),
+		Snapshot:  fresh,
+	}, nil
+}
+
+func (d *driver) execStep(ctx context.Context, step cua.Action, tx, ty int, hasTarget bool, drift *CursorDriftGuard) error {
+	switch step.Kind {
+	case cua.ActClick:
+		if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
+			return err
+		}
+		drift.Record(tx, ty)
+		return nil
+	case cua.ActDoubleClick:
+		if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 2); err != nil {
+			return err
+		}
+		drift.Record(tx, ty)
+		return nil
+	case cua.ActRightClick:
+		if err := d.backend.ClickMouse(ctx, tx, ty, mouseRight, 1); err != nil {
+			return err
+		}
+		drift.Record(tx, ty)
+		return nil
+	case cua.ActHover:
+		if err := d.backend.MoveMouse(ctx, tx, ty); err != nil {
+			return err
+		}
+		drift.Record(tx, ty)
+		return nil
+	case cua.ActDrag:
+		if err := d.backend.DragMouse(ctx, tx, ty, step.ToX, step.ToY); err != nil {
+			return err
+		}
+		drift.Record(step.ToX, step.ToY)
+		return nil
+	case cua.ActScroll:
+		return d.backend.ScrollMouse(ctx, tx, ty, step.DeltaX, step.DeltaY)
+	case cua.ActFill:
+		if hasTarget {
+			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
+				return err
+			}
+			drift.Record(tx, ty)
+		}
+		if err := d.backend.PressKey(ctx, "Ctrl+a"); err != nil {
+			return err
+		}
+		if err := d.backend.PressKey(ctx, "BackSpace"); err != nil {
+			return err
+		}
+		if step.Text != "" {
+			if err := d.backend.TypeText(ctx, step.Text); err != nil {
+				return err
+			}
+		}
+		return nil
+	case cua.ActType:
+		if hasTarget {
+			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
+				return err
+			}
+			drift.Record(tx, ty)
+		}
+		return d.backend.TypeText(ctx, step.Text)
+	case cua.ActPress:
+		if hasTarget {
+			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
+				return err
+			}
+			drift.Record(tx, ty)
+		}
+		return d.backend.PressKey(ctx, step.Key)
+	case cua.ActSelect:
+		if hasTarget {
+			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
+				return err
+			}
+			drift.Record(tx, ty)
+		}
+		if step.Text != "" {
+			if err := d.backend.TypeText(ctx, step.Text); err != nil {
+				return err
+			}
+			return d.backend.PressKey(ctx, "Return")
+		}
+		return nil
+	case cua.ActWaitSettle:
+		wait := time.Duration(step.TimeoutMs) * time.Millisecond
+		if wait <= 0 {
+			wait = defaultSettleWait
+		}
+		if wait > maxSettleWait {
+			wait = maxSettleWait
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	case cua.ActNavigate, cua.ActEvalJS:
+		return fmt.Errorf("cua/desktop: unsupported action kind %q", step.Kind)
+	default:
+		return fmt.Errorf("cua/desktop: unknown action kind %q", step.Kind)
+	}
+}
+
+func (d *driver) bestEffortTitle(ctx context.Context, windowID string) string {
+	wins, err := d.backend.Windows(ctx)
+	if err != nil {
+		return ""
+	}
+	if windowID != "" {
+		for _, w := range wins {
+			if w.ID == windowID {
+				return w.Title
+			}
+		}
+	}
+	for _, w := range wins {
+		if w.Focused {
+			return w.Title
+		}
+	}
+	return ""
+}
+
+func (d *driver) storeSnapshot(windowID string, elements map[string]rawElement) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nextID++
+	id := fmt.Sprintf("s%d", d.nextID)
+	d.snaps[id] = &cachedSnapshot{
+		id:       id,
+		windowID: windowID,
+		elements: elements,
+	}
+	d.order = append(d.order, id)
+	for len(d.order) > maxCachedSnapshots {
+		oldest := d.order[0]
+		d.order = d.order[1:]
+		delete(d.snaps, oldest)
+	}
+	return id
+}
+
+func (d *driver) lookupSnapshot(id string) (*cachedSnapshot, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	snap, ok := d.snaps[id]
+	return snap, ok
+}
+
+func (d *driver) latestSnapshot() *cachedSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.order) == 0 {
+		return nil
+	}
+	return d.snaps[d.order[len(d.order)-1]]
+}
+
+func isPositionalStep(step cua.Action, hasTarget bool) bool {
+	switch step.Kind {
+	case cua.ActClick, cua.ActDoubleClick, cua.ActRightClick, cua.ActHover, cua.ActDrag:
+		return true
+	case cua.ActScroll, cua.ActFill, cua.ActType, cua.ActPress, cua.ActSelect:
+		return hasTarget
+	default:
+		return false
+	}
+}
+
+func rectsIntersect(a, b cua.Rect) bool {
+	if b.W <= 0 || b.H <= 0 {
+		return false
+	}
+	if a.W <= 0 || a.H <= 0 {
+		return a.X >= b.X && a.X < b.X+b.W && a.Y >= b.Y && a.Y < b.Y+b.H
+	}
+	return a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
