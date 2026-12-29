@@ -101,20 +101,21 @@ func (e *Engine) isAttachMode() bool {
 	return e.cfg.Mode == ModeAttach
 }
 
-func (e *Engine) ensureStarted(callerCtx context.Context) error {
+func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, error) {
 	for {
 		if err := callerCtx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 
 		e.mu.Lock()
 		if e.closed {
 			e.mu.Unlock()
-			return errors.New("browser: engine is closed")
+			return nil, errors.New("browser: engine is closed")
 		}
 		if e.started && e.browserCtx != nil && e.browserCtx.Err() == nil {
+			browserCtx := e.browserCtx
 			e.mu.Unlock()
-			return nil
+			return browserCtx, nil
 		}
 		if waitCh := e.starting; waitCh != nil {
 			baseCtx := e.baseCtx
@@ -123,9 +124,9 @@ func (e *Engine) ensureStarted(callerCtx context.Context) error {
 			case <-waitCh:
 				continue
 			case <-callerCtx.Done():
-				return callerCtx.Err()
+				return nil, callerCtx.Err()
 			case <-baseCtx.Done():
-				return errors.New("browser: engine is closed")
+				return nil, errors.New("browser: engine is closed")
 			}
 		}
 
@@ -173,7 +174,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) error {
 		close(waitCh)
 		if startErr != nil {
 			e.mu.Unlock()
-			return startErr
+			return nil, startErr
 		}
 		if e.closed {
 			e.mu.Unlock()
@@ -183,7 +184,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) error {
 			if allocCancel != nil {
 				allocCancel()
 			}
-			return errors.New("browser: engine is closed")
+			return nil, errors.New("browser: engine is closed")
 		}
 		e.allocCtx = allocCtx
 		e.allocCancel = allocCancel
@@ -191,7 +192,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) error {
 		e.browserCancel = browserCancel
 		e.started = true
 		e.mu.Unlock()
-		return nil
+		return browserCtx, nil
 	}
 }
 
@@ -249,12 +250,12 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 
 // Tabs returns all currently open browser page tabs.
 func (e *Engine) Tabs(ctx context.Context) ([]Tab, error) {
-	if err := e.ensureStarted(ctx); err != nil {
+	browserCtx, err := e.ensureStarted(ctx)
+	if err != nil {
 		return nil, err
 	}
 
 	e.mu.Lock()
-	browserCtx := e.browserCtx
 	activeID := e.activeTabID
 	e.mu.Unlock()
 
@@ -292,18 +293,12 @@ func (e *Engine) Tabs(ctx context.Context) ([]Tab, error) {
 
 // OpenTab opens a new browser tab, navigates to rawURL when non-empty, and marks it active.
 func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
-	if err := e.ensureStarted(ctx); err != nil {
+	browserCtx, err := e.ensureStarted(ctx)
+	if err != nil {
 		return Tab{}, err
 	}
 
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return Tab{}, errors.New("browser: engine is closed")
-	}
-	browserCtx := e.browserCtx
 	attach := e.isAttachMode()
-	e.mu.Unlock()
 
 	var ctxOpts []chromedp.ContextOption
 	if attach {
@@ -333,10 +328,10 @@ func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
 	}
 
 	e.mu.Lock()
-	if e.closed {
+	if e.closed || e.browserCtx != browserCtx {
 		e.mu.Unlock()
 		tabCancel()
-		return Tab{}, errors.New("browser: engine is closed")
+		return Tab{}, errors.New("browser: session closed or restarted")
 	}
 	e.tabs[tabID] = ts
 	e.activeTabID = tabID
@@ -376,13 +371,10 @@ func (e *Engine) ActivateTab(ctx context.Context, tabID string) error {
 	if strings.TrimSpace(tabID) == "" {
 		return errors.New("browser: empty tab ID")
 	}
-	if err := e.ensureStarted(ctx); err != nil {
+	browserCtx, err := e.ensureStarted(ctx)
+	if err != nil {
 		return err
 	}
-
-	e.mu.Lock()
-	browserCtx := e.browserCtx
-	e.mu.Unlock()
 
 	opCtx, cancel := deriveOpContext(browserCtx, ctx)
 	defer cancel()
@@ -404,12 +396,12 @@ func (e *Engine) CloseTab(ctx context.Context, tabID string) error {
 	if strings.TrimSpace(tabID) == "" {
 		return errors.New("browser: empty tab ID")
 	}
-	if err := e.ensureStarted(ctx); err != nil {
+	browserCtx, err := e.ensureStarted(ctx)
+	if err != nil {
 		return err
 	}
 
 	e.mu.Lock()
-	browserCtx := e.browserCtx
 	attach := e.isAttachMode()
 	ts := e.tabs[tabID]
 	delete(e.tabs, tabID)
@@ -474,7 +466,8 @@ func (ts *tabSession) storeSnapshot(snapID string, refs map[string]nodeEntry) {
 }
 
 func (e *Engine) resolveTab(callerCtx context.Context, tabID string) (*tabSession, error) {
-	if err := e.ensureStarted(callerCtx); err != nil {
+	browserCtx, err := e.ensureStarted(callerCtx)
+	if err != nil {
 		return nil, err
 	}
 
@@ -503,7 +496,6 @@ func (e *Engine) resolveTab(callerCtx context.Context, tabID string) (*tabSessio
 			e.activeTabID = ""
 		}
 	}
-	browserCtx := e.browserCtx
 	attach := e.isAttachMode()
 	e.mu.Unlock()
 
@@ -538,22 +530,24 @@ func (e *Engine) resolveTab(callerCtx context.Context, tabID string) (*tabSessio
 		e.mu.Lock()
 		ts := e.tabs[tab.ID]
 		e.mu.Unlock()
+		if ts == nil {
+			return nil, errors.New("browser: tab closed during creation")
+		}
 		return ts, nil
 	}
 
-	return e.attachExistingTarget(callerCtx, targetID, attach)
+	return e.attachExistingTarget(callerCtx, browserCtx, targetID, attach)
 }
 
-func (e *Engine) attachExistingTarget(callerCtx context.Context, targetID string, attach bool) (*tabSession, error) {
+func (e *Engine) attachExistingTarget(callerCtx, browserCtx context.Context, targetID string, attach bool) (*tabSession, error) {
 	e.mu.Lock()
-	if ts, ok := e.tabs[targetID]; ok {
+	if ts, ok := e.tabs[targetID]; ok && ts.ctx.Err() == nil {
 		if e.activeTabID == "" {
 			e.activeTabID = targetID
 		}
 		e.mu.Unlock()
 		return ts, nil
 	}
-	browserCtx := e.browserCtx
 	e.mu.Unlock()
 
 	ctxOpts := []chromedp.ContextOption{chromedp.WithTargetID(target.ID(targetID))}
@@ -577,12 +571,12 @@ func (e *Engine) attachExistingTarget(callerCtx context.Context, targetID string
 	}
 
 	e.mu.Lock()
-	if e.closed {
+	if e.closed || e.browserCtx != browserCtx {
 		e.mu.Unlock()
 		tabCancel()
-		return nil, errors.New("browser: engine is closed")
+		return nil, errors.New("browser: session closed or restarted")
 	}
-	if existing, ok := e.tabs[targetID]; ok {
+	if existing, ok := e.tabs[targetID]; ok && existing.ctx.Err() == nil {
 		e.mu.Unlock()
 		tabCancel()
 		return existing, nil

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -600,4 +601,69 @@ func TestEngineRecoversAfterBrowserExit(t *testing.T) {
 	if tab2.Title != "Recovered" {
 		t.Fatalf("Title = %q, want %q", tab2.Title, "Recovered")
 	}
+}
+
+func TestConcurrentRecoveryAndOperations(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Concurrent</title></head><body><button type="button">Ping</button></body></html>`))
+	}))
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	if _, err := eng.OpenTab(ctx, srv.URL); err != nil {
+		t.Fatalf("seed OpenTab: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 8 {
+				_, _ = eng.Tabs(ctx)
+				_, _ = eng.Snapshot(ctx, SnapshotOptions{})
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			_, _ = eng.OpenTab(ctx, srv.URL)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 3 {
+			time.Sleep(150 * time.Millisecond)
+			eng.mu.Lock()
+			bc := eng.browserCancel
+			eng.mu.Unlock()
+			if bc != nil {
+				bc()
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	tab, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("final OpenTab failed: %v", err)
+	}
+	if tab.Title != "Concurrent" {
+		t.Fatalf("final tab Title = %q, want %q", tab.Title, "Concurrent")
+	}
+	snap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab.ID})
+	if err != nil {
+		t.Fatalf("final Snapshot failed: %v", err)
+	}
+	findRefByRoleAndName(t, snap.Elements, "button", "Ping")
 }
