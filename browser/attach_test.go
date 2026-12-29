@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,14 +154,24 @@ func TestModeAttachKeepsExternalBrowserAlive(t *testing.T) {
 	}
 
 	cmdCtx, cmdCancel := context.WithCancel(context.Background())
+	var stderr safeBuffer
 	cmd := exec.CommandContext(cmdCtx, chromeBin,
-		"--headless=new",
+		"--headless",
 		"--no-sandbox",
+		"--no-first-run",
+		"--no-default-browser-check",
 		"--disable-gpu",
+		"--disable-dev-shm-usage",
+		"--disable-background-networking",
+		"--disable-extensions",
+		"--disable-sync",
+		"--password-store=basic",
+		"--use-mock-keychain",
 		"--remote-debugging-port=0",
 		"--user-data-dir="+profileDir,
 		"about:blank",
 	)
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		cmdCancel()
 		_ = os.RemoveAll(profileDir)
@@ -184,7 +195,7 @@ func TestModeAttachKeepsExternalBrowserAlive(t *testing.T) {
 		_ = os.RemoveAll(profileDir)
 	})
 
-	wsURL := waitForDevToolsActivePort(t, profileDir, 10*time.Second)
+	wsURL := waitForDevToolsActivePort(t, profileDir, 15*time.Second, waitCh, &stderr)
 	if !strings.HasPrefix(wsURL, "ws://127.0.0.1:") {
 		t.Fatalf("unexpected wsURL %q", wsURL)
 	}
@@ -248,7 +259,24 @@ func TestModeAttachKeepsExternalBrowserAlive(t *testing.T) {
 	}
 }
 
-func waitForDevToolsActivePort(t *testing.T, profileDir string, timeout time.Duration) string {
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func waitForDevToolsActivePort(t *testing.T, profileDir string, timeout time.Duration, waitCh chan error, stderr *safeBuffer) string {
 	t.Helper()
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
@@ -260,8 +288,11 @@ func waitForDevToolsActivePort(t *testing.T, profileDir string, timeout time.Dur
 			return wsURL
 		}
 		select {
+		case err := <-waitCh:
+			waitCh <- err
+			t.Fatalf("external Chrome exited before writing DevToolsActivePort: %v\nstderr:\n%s", err, stderr.String())
 		case <-deadline.C:
-			t.Fatalf("timed out waiting for DevToolsActivePort in %s", profileDir)
+			t.Fatalf("timed out waiting for DevToolsActivePort in %s\nstderr:\n%s", profileDir, stderr.String())
 		case <-ticker.C:
 		}
 	}
