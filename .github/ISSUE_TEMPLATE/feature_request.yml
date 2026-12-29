@@ -1,0 +1,37 @@
+name: Feature request
+description: Propose a capability or improvement for cua
+title: "feat(<scope>): "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Area
+      options:
+        - cua (core / RenderMarks)
+        - cua/browser
+        - cua/desktop (Linux)
+        - cua/desktop (Windows)
+        - cua/desktop (other OS)
+        - cua/mcp
+        - cmd/cua-mcp
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What task or workflow is blocked or awkward today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the API, CLI flag, or backend behavior. Keep it CGO_ENABLED=0 and event-driven where applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

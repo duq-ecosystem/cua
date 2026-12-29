@@ -22,9 +22,9 @@ jobs:
           failed=0
           pattern='(\b[d]uq\b|[d]uq-|[ _][d]uq|\b[n]est\b|[d]uck[ _-]?hud|[t]elegram)'
           while IFS= read -r -d '' file; do
-            if sed 's|github\.com/[d]uq-ecosystem/cua||g' "$file" | grep -niE "$pattern" >/dev/null; then
+            if sed -e 's|github\.com/[d]uq-ecosystem/cua||g' -e 's|img\.shields\.io/github/v/release/[d]uq-ecosystem/cua||g' "$file" | grep -niE "$pattern" >/dev/null; then
               echo "Forbidden coupling term found in $file:"
-              sed 's|github\.com/[d]uq-ecosystem/cua||g' "$file" | grep -niE "$pattern" || true
+              sed -e 's|github\.com/[d]uq-ecosystem/cua||g' -e 's|img\.shields\.io/github/v/release/[d]uq-ecosystem/cua||g' "$file" | grep -niE "$pattern" || true
               failed=1
             fi
           done < <(git ls-files -z)
