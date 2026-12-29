@@ -1,0 +1,33 @@
+version: "2"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - errorlint
+    - forbidigo
+    - misspell
+    - unconvert
+    - gocritic
+    - bodyclose
+    - copyloopvar
+    - intrange
+  settings:
+    forbidigo:
+      forbid:
+        - pattern: ^time\.Sleep$
+          msg: "use event-driven waits or context timers instead of time.Sleep"
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - forbidigo
