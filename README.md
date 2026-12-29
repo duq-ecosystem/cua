@@ -129,6 +129,8 @@ CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
 
 ### Client Configurations
 
+By default, `cua-mcp` enables both `--browser` and `--desktop` tools and runs managed Chromium with `--headless` enabled (`true`). Pass `--desktop=false`, `--browser=false`, or `--headless=false` to override boolean defaults.
+
 #### Claude Code (`.mcp.json` or `~/.claude.json`)
 
 ```json
@@ -136,7 +138,7 @@ CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
   "mcpServers": {
     "cua": {
       "command": "cua-mcp",
-      "args": ["--browser", "--headless"]
+      "args": ["--desktop=false"]
     }
   }
 }
@@ -149,7 +151,7 @@ CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
   "mcpServers": {
     "cua": {
       "command": "cua-mcp",
-      "args": ["--browser", "--desktop"]
+      "args": ["--headless=false"]
     }
   }
 }
@@ -162,13 +164,13 @@ CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
   "mcpServers": {
     "cua": {
       "command": "cua-mcp",
-      "args": ["--browser", "--desktop", "--state-dir", "/tmp/cua-state"]
+      "args": ["--state-dir", "/tmp/cua-state"]
     }
   }
 }
 ```
 
-#### Generic MCP Host (stdio with custom flags)
+#### Generic MCP Host (attach mode over stdio)
 
 ```json
 {
@@ -176,10 +178,10 @@ CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
     "cua": {
       "command": "/usr/local/bin/cua-mcp",
       "args": [
-        "--browser",
+        "--browser-mode", "attach",
         "--user-data-dir", "/path/to/chrome-profile",
         "--cdp-endpoint", "ws://127.0.0.1:9222/devtools/browser/...",
-        "--state-dir", "/path/to/cua-state"
+        "--desktop=false"
       ]
     }
   }
@@ -188,26 +190,27 @@ CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
 
 ### CLI Flags Reference
 
-| Flag | Description |
-|---|---|
-| `--browser` | Enable `browser_*` MCP tools. |
-| `--desktop` | Enable `screen_*` MCP desktop/screen tools. |
-| `--headless` | Run managed Chromium/Chrome in headless mode. |
-| `--cdp-endpoint` | Explicit CDP `ws://` or `http://` endpoint for attach mode. |
-| `--user-data-dir` | Chrome profile directory for managed mode or `DevToolsActivePort` attach discovery. |
-| `--state-dir` | Directory for temporary screenshot artifacts and state. |
-| `--version` | Print version information and exit. |
+| Flag | Default | Description |
+|---|---|---|
+| `--browser` | `true` | Enable `browser_*` MCP tools (`--browser=false` to disable). |
+| `--desktop` | `true` | Enable `screen_*` MCP desktop tools (`--desktop=false` to disable). |
+| `--headless` | `true` | Run managed Chromium/Chrome in headless mode (`--headless=false` for a visible window). |
+| `--browser-mode` | `"managed"` | Browser connection mode: `"managed"` or `"attach"` (also auto-inferred as `"attach"` when `--cdp-endpoint` is set). |
+| `--cdp-endpoint` | `""` | Explicit Chrome DevTools Protocol `ws://` or `http://` endpoint for attach mode. |
+| `--user-data-dir` | `""` | Persistent Chrome profile directory (managed profile or `DevToolsActivePort` attach discovery). |
+| `--state-dir` | `""` | State directory for desktop backend permissions (defaults to `<UserConfigDir>/cua`). |
+| `--version` | `false` | Print version information and exit. |
 
 ### MCP Tool Reference
 
 | Tool | Purpose | Key Parameters | Return Payload |
 |---|---|---|---|
-| `browser_tabs` | List, open, focus, or close browser tabs. | `action` (`list`, `open`, `focus`, `close`), `tab_id`, `url` | Active tab list, tab IDs, titles, and URLs. |
-| `browser_snapshot` | Capture a pruned AXTree and optional Set-of-Marks image of a tab. | `tab_id`, `vision`, `marks`, `max_edge` | `snapshot_id`, compact `@e1..@eN` element index, and optional JPEG image. |
-| `browser_act` | Execute a batch of browser actions against a snapshot. | `tab_id`, `snapshot_id`, `actions[]`, `vision` | `completed` count, interruption state, `eval_output`, and refreshed post-action `Snapshot`. |
-| `screen_windows` | Enumerate visible desktop windows and bounds. | Optional filter parameters | List of window IDs, titles, application names, and bounds. |
-| `screen_snapshot` | Capture a native accessibility snapshot and optional Set-of-Marks screen image. | `window_id`, `vision`, `marks`, `max_edge` | `snapshot_id`, `@e1..@eN` native UI element tree, and optional JPEG image. |
-| `screen_act` | Execute batched mouse/keyboard/window actions on the desktop. | `window_id`, `snapshot_id`, `actions[]`, `vision` | `completed` count, human-takeover interruption status, and refreshed `Snapshot`. |
+| `browser_tabs` | List, open, activate, or close browser tabs. | `action` (`list`, `open`, `activate`, `close`), `url`, `tab_id` | Open tab list or activated/closed tab status. |
+| `browser_snapshot` | Capture a pruned AXTree and optional Set-of-Marks image of a tab. | `tab_id`, `vision`, `marks`, `max_edge` | Compact `snapshot=sN` `@e1..@eN` element index and optional JPEG image. |
+| `browser_act` | Execute a batch of browser actions against a snapshot. | `tab_id`, `snapshot_id`, `steps` (required `Action[]`), `vision` | `completed` count, interruption state, `eval_output`, and refreshed post-action `Snapshot`. |
+| `screen_windows` | List open desktop windows, optionally focusing one first. | `action` (`list`, `focus`), `focus_id`, `window_id` | List of window IDs, focus state, app names, titles, monitors, and logical bounds. |
+| `screen_snapshot` | Capture a native accessibility snapshot and optional Set-of-Marks screen image. | `window_id`, `vision`, `marks`, `crop` (`{x,y,w,h}`), `max_edge` | Compact `snapshot=sN` `@e1..@eN` native UI element index and optional JPEG image. |
+| `screen_act` | Execute batched mouse/keyboard actions on the desktop. | `snapshot_id`, `steps` (required `Action[]`), `vision` | `completed` count, human-takeover interruption status, and refreshed `Snapshot`. |
 
 ## Platform Prerequisites
 

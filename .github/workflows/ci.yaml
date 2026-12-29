@@ -61,6 +61,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: browser-actions/setup-chrome@v1
+      - name: Check Chrome availability
+        id: chrome_check
+        run: |
+          if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 || command -v chrome >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install Chrome if missing
+        if: steps.chrome_check.outputs.installed != 'true'
+        uses: browser-actions/setup-chrome@v1
       - name: Run tests
+        env:
+          CI: "true"
         run: go test -race -count=1 ./...

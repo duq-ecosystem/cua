@@ -182,12 +182,13 @@ func TestSnapshotPruningAndVision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode Vision+Marks JPEG: %v", err)
 	}
-	if decodedMarked.Bounds().Dx() != visMarked.Width || decodedMarked.Bounds().Dy() != visMarked.Height {
-		t.Fatalf("decoded JPEG %dx%d != snapshot %dx%d",
-			decodedMarked.Bounds().Dx(), decodedMarked.Bounds().Dy(), visMarked.Width, visMarked.Height)
+	if visMarked.Width != snap.Width || visMarked.Height != snap.Height {
+		t.Fatalf("Vision snapshot logical viewport %dx%d != baseline %dx%d",
+			visMarked.Width, visMarked.Height, snap.Width, snap.Height)
 	}
-	if max(visMarked.Width, visMarked.Height) > 960 {
-		t.Fatalf("expected MaxEdge <= 960, got %dx%d", visMarked.Width, visMarked.Height)
+	if max(decodedMarked.Bounds().Dx(), decodedMarked.Bounds().Dy()) > 960 {
+		t.Fatalf("expected decoded JPEG MaxEdge <= 960, got %dx%d",
+			decodedMarked.Bounds().Dx(), decodedMarked.Bounds().Dy())
 	}
 
 	// Vision without Marks.

@@ -125,13 +125,11 @@ func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions)
 		if opts.Marks {
 			markElems = scaleElementsForImage(elems, img, vpW, vpH)
 		}
-		jpegBytes, w, h, err := cua.RenderMarks(img, markElems, opts.MaxEdge, defaultJPEGQual)
+		jpegBytes, _, _, err := cua.RenderMarks(img, markElems, opts.MaxEdge, defaultJPEGQual)
 		if err != nil {
 			return cua.Snapshot{}, nil, fmt.Errorf("browser: render marks: %w", err)
 		}
 		snap.JPEG = jpegBytes
-		snap.Width = w
-		snap.Height = h
 	}
 
 	return snap, refs, nil

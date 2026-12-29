@@ -5,20 +5,32 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/chromedp/chromedp/kb"
 	"github.com/duq-ecosystem/cua"
 )
 
 func findChromeBinary(t *testing.T) string {
 	t.Helper()
-	for _, candidate := range []string{"/usr/bin/google-chrome", "google-chrome", "chromium", "chromium-browser"} {
+	for _, candidate := range []string{
+		"/usr/bin/google-chrome",
+		"google-chrome",
+		"google-chrome-stable",
+		"chrome",
+		"chromium",
+		"chromium-browser",
+	} {
 		if path, err := exec.LookPath(candidate); err == nil {
 			return path
 		}
+	}
+	if os.Getenv("CI") != "" {
+		t.Fatal("CI is set but no Chrome/Chromium binary was found")
 	}
 	t.Skip("no Chrome/Chromium binary available")
 	return ""
@@ -54,6 +66,33 @@ func findRefByRoleAndName(t *testing.T, elems []cua.Element, role, name string) 
 	return findElementByRoleAndName(t, elems, role, name).Ref
 }
 
+func TestParseKeyChord(t *testing.T) {
+	cases := []struct {
+		spec     string
+		wantKey  string
+		wantMods kb.Modifier
+	}{
+		{spec: "Ctrl+A", wantKey: "a", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+C", wantKey: "c", wantMods: kb.ModifierCtrl},
+		{spec: "Meta+K", wantKey: "k", wantMods: kb.ModifierMeta},
+		{spec: "Ctrl+Shift+a", wantKey: "A", wantMods: kb.ModifierCtrl | kb.ModifierShift},
+		{spec: "A", wantKey: "A", wantMods: kb.ModifierShift},
+		{spec: "a", wantKey: "a", wantMods: kb.ModifierNone},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.spec, func(t *testing.T) {
+			key, mods, err := parseKeyChord(tc.spec)
+			if err != nil {
+				t.Fatalf("parseKeyChord(%q): %v", tc.spec, err)
+			}
+			if key != tc.wantKey || mods != tc.wantMods {
+				t.Fatalf("parseKeyChord(%q) = (%q, %v), want (%q, %v)", tc.spec, key, mods, tc.wantKey, tc.wantMods)
+			}
+		})
+	}
+}
+
 func TestActAllActionKinds(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +103,7 @@ func TestActAllActionKinds(t *testing.T) {
 <body style="margin:0;padding:12px;height:2400px;font-family:sans-serif">
   <div style="display:flex;flex-direction:column;gap:8px;max-width:420px">
     <input id="fill-input" type="text" aria-label="Fill Input" />
+    <x-input id="custom-input" tabindex="0" role="textbox" aria-label="Custom Input" style="display:block;height:24px;border:1px solid #888"></x-input>
     <input id="type-input" type="text" aria-label="Type Input" />
     <select id="color-select" aria-label="Color Select">
       <option value="red">Red</option>
@@ -79,10 +119,17 @@ func TestActAllActionKinds(t *testing.T) {
     <div id="async-slot"></div>
   </div>
   <script>
+    customElements.define('x-input', class extends HTMLElement {
+      get value() { return this._val || ''; }
+      set value(v) { this._val = v; }
+    });
     window.__log = {
       filled: '',
+      customFilled: '',
       typed: '',
       pressedEnter: false,
+      ctrlACtrl: false,
+      ctrlAShift: true,
       selected: '',
       clicked: 0,
       dblClicked: 0,
@@ -93,8 +140,15 @@ func TestActAllActionKinds(t *testing.T) {
       dragEndX: 0
     };
     document.getElementById('fill-input').addEventListener('input', e => { window.__log.filled = e.target.value; });
+    document.getElementById('custom-input').addEventListener('input', e => { window.__log.customFilled = e.target.value; });
     document.getElementById('type-input').addEventListener('input', e => { window.__log.typed = e.target.value; });
-    document.getElementById('type-input').addEventListener('keydown', e => { if (e.key === 'Enter') window.__log.pressedEnter = true; });
+    document.getElementById('type-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') window.__log.pressedEnter = true;
+      if (e.key.toLowerCase() === 'a' && e.ctrlKey) {
+        window.__log.ctrlACtrl = e.ctrlKey;
+        window.__log.ctrlAShift = e.shiftKey;
+      }
+    });
     document.getElementById('color-select').addEventListener('change', e => { window.__log.selected = e.target.value; });
     document.getElementById('click-btn').addEventListener('click', () => { window.__log.clicked++; });
     document.getElementById('dbl-btn').addEventListener('dblclick', () => { window.__log.dblClicked++; });
@@ -147,6 +201,7 @@ func TestActAllActionKinds(t *testing.T) {
 	}
 
 	fillRef := findRefByRoleAndName(t, snap.Elements, "textbox", "Fill Input")
+	customRef := findRefByRoleAndName(t, snap.Elements, "textbox", "Custom Input")
 	typeRef := findRefByRoleAndName(t, snap.Elements, "textbox", "Type Input")
 	selectRef := findRefByRoleAndName(t, snap.Elements, "combobox", "Color Select")
 	clickRef := findRefByRoleAndName(t, snap.Elements, "button", "Click Target")
@@ -158,8 +213,10 @@ func TestActAllActionKinds(t *testing.T) {
 
 	res, err := eng.Act(ctx, tab.ID, snap.ID, []cua.Action{
 		{Kind: cua.ActFill, Ref: fillRef, Text: "filled-value"},
+		{Kind: cua.ActFill, Ref: customRef, Text: "custom-ok"},
 		{Kind: cua.ActType, Ref: typeRef, Text: "typed"},
 		{Kind: cua.ActPress, Ref: typeRef, Key: "Enter"},
+		{Kind: cua.ActPress, Ref: typeRef, Key: "Ctrl+A"},
 		{Kind: cua.ActSelect, Ref: selectRef, Text: "Green"},
 		{Kind: cua.ActClick, Ref: "@" + clickRef},
 		{Kind: cua.ActDoubleClick, Ref: dblRef},
@@ -174,13 +231,16 @@ func TestActAllActionKinds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Act batch 1 failed: %v", err)
 	}
-	if res.Completed != 13 {
-		t.Fatalf("Completed = %d, want 13", res.Completed)
+	if res.Completed != 15 {
+		t.Fatalf("Completed = %d, want 15", res.Completed)
 	}
 	for _, want := range []string{
 		`"filled":"filled-value"`,
+		`"customFilled":"custom-ok"`,
 		`"typed":"typed"`,
 		`"pressedEnter":true`,
+		`"ctrlACtrl":true`,
+		`"ctrlAShift":false`,
 		`"selected":"green"`,
 		`"clicked":1`,
 		`"dblClicked":1`,
@@ -221,12 +281,17 @@ func TestActSPAMidBatchStaleRefDetection(t *testing.T) {
 <head><title>SPA Rerender</title></head>
 <body>
   <button id="replace" type="button">Replace UI</button>
+  <button id="hide-btn" type="button">Hide Next</button>
+  <button id="target-hidden" type="button">Soon Hidden</button>
   <div id="container">
     <button id="old" type="button">Old Action</button>
   </div>
   <script>
     document.getElementById('replace').addEventListener('click', function() {
       document.getElementById('container').innerHTML = '<button id="fresh" type="button">Fresh Action</button>';
+    });
+    document.getElementById('hide-btn').addEventListener('click', function() {
+      document.getElementById('target-hidden').style.visibility = 'hidden';
     });
   </script>
 </body>
@@ -268,6 +333,23 @@ func TestActSPAMidBatchStaleRefDetection(t *testing.T) {
 		t.Fatalf("expected fresh snapshot ID different from %q, got %q", snap.ID, res.Snapshot.ID)
 	}
 	findRefByRoleAndName(t, res.Snapshot.Elements, "button", "Fresh Action")
+
+	// Also verify mid-batch visibility: hidden triggers stale-ref detection.
+	refHide := findRefByRoleAndName(t, res.Snapshot.Elements, "button", "Hide Next")
+	refSoonHidden := findRefByRoleAndName(t, res.Snapshot.Elements, "button", "Soon Hidden")
+	visRes, visErr := eng.Act(ctx, tab.ID, res.Snapshot.ID, []cua.Action{
+		{Kind: cua.ActClick, Ref: refHide},
+		{Kind: cua.ActClick, Ref: refSoonHidden},
+	}, false, cua.Hooks{})
+	if visErr == nil || !strings.Contains(visErr.Error(), refSoonHidden) {
+		t.Fatalf("expected stale ref error for visibility:hidden ref %q, got (%+v, %v)", refSoonHidden, visRes, visErr)
+	}
+	if visRes.Completed != 1 {
+		t.Fatalf("Completed = %d, want 1", visRes.Completed)
+	}
+	if visRes.Snapshot.ID == "" || visRes.Snapshot.ID == res.Snapshot.ID {
+		t.Fatalf("expected fresh snapshot after visibility:hidden stale ref, got %q", visRes.Snapshot.ID)
+	}
 
 	// Also verify unknown snapshotID fails cleanly with a fresh snapshot.
 	unkRes, unkErr := eng.Act(ctx, tab.ID, "s999999", []cua.Action{
@@ -431,5 +513,91 @@ func TestMultiTabLifecycle(t *testing.T) {
 		if tab.ID == t2.ID {
 			t.Fatalf("closed tab %s still present in %+v", t2.ID, tabs)
 		}
+	}
+}
+
+func TestCloseUnblocksBlockedStartupIO(t *testing.T) {
+	reqArrived := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-reqArrived:
+		default:
+			close(reqArrived)
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	eng := New(Config{
+		Mode:        ModeAttach,
+		CDPEndpoint: srv.URL,
+	})
+
+	tabsErrCh := make(chan error, 1)
+	go func() {
+		_, err := eng.Tabs(context.Background())
+		tabsErrCh <- err
+	}()
+
+	select {
+	case <-reqArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for /json/version request")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- eng.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Close() blocked during stuck startup I/O")
+	}
+
+	select {
+	case err := <-tabsErrCh:
+		if err == nil {
+			t.Fatal("expected Tabs() to unblock with error after Close()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Tabs() did not unblock after Close()")
+	}
+}
+
+func TestEngineRecoversAfterBrowserExit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Recovered</title></head><body><button type="button">OK</button></body></html>`))
+	}))
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if _, err := eng.OpenTab(ctx, srv.URL); err != nil {
+		t.Fatalf("initial OpenTab: %v", err)
+	}
+
+	// Simulate unexpected browser exit by canceling the active browserCtx.
+	eng.mu.Lock()
+	bc := eng.browserCancel
+	eng.mu.Unlock()
+	if bc == nil {
+		t.Fatal("expected non-nil browserCancel")
+	}
+	bc()
+
+	tab2, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("OpenTab after browser exit failed: %v", err)
+	}
+	if tab2.Title != "Recovered" {
+		t.Fatalf("Title = %q, want %q", tab2.Title, "Recovered")
 	}
 }

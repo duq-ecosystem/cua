@@ -79,6 +79,7 @@ type Engine struct {
 	browserCancel context.CancelFunc
 	started       bool
 	closed        bool
+	starting      chan struct{}
 	activeTabID   string
 	tabs          map[string]*tabSession
 
@@ -101,32 +102,119 @@ func (e *Engine) isAttachMode() bool {
 }
 
 func (e *Engine) ensureStarted(callerCtx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.closed {
-		return errors.New("browser: engine is closed")
-	}
-	if e.started {
-		return nil
-	}
-
-	var allocCtx context.Context
-	var allocCancel context.CancelFunc
-	var browserCtx context.Context
-	var browserCancel context.CancelFunc
-
-	if e.isAttachMode() {
-		wsURL, err := resolveAttachEndpoint(callerCtx, e.cfg)
-		if err != nil {
+	for {
+		if err := callerCtx.Err(); err != nil {
 			return err
 		}
-		allocCtx, allocCancel = remote.NewAllocator(e.baseCtx, wsURL)
+
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return errors.New("browser: engine is closed")
+		}
+		if e.started && e.browserCtx != nil && e.browserCtx.Err() == nil {
+			e.mu.Unlock()
+			return nil
+		}
+		if waitCh := e.starting; waitCh != nil {
+			baseCtx := e.baseCtx
+			e.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-callerCtx.Done():
+				return callerCtx.Err()
+			case <-baseCtx.Done():
+				return errors.New("browser: engine is closed")
+			}
+		}
+
+		var staleTabs []*tabSession
+		var staleBrowserCancel context.CancelFunc
+		var staleAllocCancel context.CancelFunc
+		if e.started {
+			for _, ts := range e.tabs {
+				staleTabs = append(staleTabs, ts)
+			}
+			clear(e.tabs)
+			e.activeTabID = ""
+			staleBrowserCancel = e.browserCancel
+			staleAllocCancel = e.allocCancel
+			e.browserCtx = nil
+			e.browserCancel = nil
+			e.allocCtx = nil
+			e.allocCancel = nil
+			e.started = false
+		}
+
+		waitCh := make(chan struct{})
+		e.starting = waitCh
+		baseCtx := e.baseCtx
+		cfg := e.cfg
+		attach := e.isAttachMode()
+		e.mu.Unlock()
+
+		for _, ts := range staleTabs {
+			if ts.cancel != nil {
+				ts.cancel()
+			}
+		}
+		if staleBrowserCancel != nil {
+			staleBrowserCancel()
+		}
+		if staleAllocCancel != nil {
+			staleAllocCancel()
+		}
+
+		allocCtx, allocCancel, browserCtx, browserCancel, startErr := startBrowserSession(callerCtx, baseCtx, cfg, attach)
+
+		e.mu.Lock()
+		e.starting = nil
+		close(waitCh)
+		if startErr != nil {
+			e.mu.Unlock()
+			return startErr
+		}
+		if e.closed {
+			e.mu.Unlock()
+			if browserCancel != nil {
+				browserCancel()
+			}
+			if allocCancel != nil {
+				allocCancel()
+			}
+			return errors.New("browser: engine is closed")
+		}
+		e.allocCtx = allocCtx
+		e.allocCancel = allocCancel
+		e.browserCtx = browserCtx
+		e.browserCancel = browserCancel
+		e.started = true
+		e.mu.Unlock()
+		return nil
+	}
+}
+
+func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach bool) (
+	allocCtx context.Context,
+	allocCancel context.CancelFunc,
+	browserCtx context.Context,
+	browserCancel context.CancelFunc,
+	err error,
+) {
+	if attach {
+		attachCtx, attachCancel := deriveOpContext(baseCtx, callerCtx)
+		wsURL, err := resolveAttachEndpoint(attachCtx, cfg)
+		attachCancel()
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		allocCtx, allocCancel = remote.NewAllocator(baseCtx, wsURL)
 		browserCtx, browserCancel = chromedp.NewContext(allocCtx, chromedp.WithDetachOnCancel())
 	} else {
 		execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+6)
 		execOpts = append(execOpts, chromedp.DefaultExecAllocatorOptions[:]...)
-		if !e.cfg.Headless {
+		if !cfg.Headless {
 			execOpts = append(execOpts, chromedp.VisibleWindow)
 		}
 		execOpts = append(execOpts,
@@ -134,13 +222,13 @@ func (e *Engine) ensureStarted(callerCtx context.Context) error {
 			chromedp.DisableGPU,
 			chromedp.WindowSize(defaultViewportW, defaultViewportH),
 		)
-		if e.cfg.BinaryPath != "" {
-			execOpts = append(execOpts, chromedp.ExecPath(e.cfg.BinaryPath))
+		if cfg.BinaryPath != "" {
+			execOpts = append(execOpts, chromedp.ExecPath(cfg.BinaryPath))
 		}
-		if e.cfg.UserDataDir != "" {
-			execOpts = append(execOpts, chromedp.UserDataDir(e.cfg.UserDataDir))
+		if cfg.UserDataDir != "" {
+			execOpts = append(execOpts, chromedp.UserDataDir(cfg.UserDataDir))
 		}
-		allocCtx, allocCancel = chromedp.NewExecAllocator(e.baseCtx, execOpts...)
+		allocCtx, allocCancel = chromedp.NewExecAllocator(baseCtx, execOpts...)
 		browserCtx, browserCancel = chromedp.NewContext(allocCtx)
 	}
 
@@ -153,15 +241,10 @@ func (e *Engine) ensureStarted(callerCtx context.Context) error {
 	}); err != nil {
 		browserCancel()
 		allocCancel()
-		return fmt.Errorf("browser: start session: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("browser: start session: %w", err)
 	}
 
-	e.allocCtx = allocCtx
-	e.allocCancel = allocCancel
-	e.browserCtx = browserCtx
-	e.browserCancel = browserCancel
-	e.started = true
-	return nil
+	return allocCtx, allocCancel, browserCtx, browserCancel, nil
 }
 
 // Tabs returns all currently open browser page tabs.
@@ -571,6 +654,7 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []cua.
 		}
 
 		stepEval, err := executeActionStep(opCtx, step, target)
+		releaseRemoteObject(opCtx, target.objectID)
 		cancel()
 		if err != nil {
 			freshSnap, _ := e.captureAndStoreSnapshotLocked(ctx, ts, snapOpts)
@@ -643,6 +727,7 @@ func resolveStepTarget(opCtx context.Context, step cua.Action, snapID string, sn
 
 	const checkConnectedJS = `function() {
   if (!this || !this.isConnected) return false;
+  if (this instanceof Element && window.getComputedStyle(this).visibility === 'hidden') return false;
   if (typeof this.scrollIntoView === 'function') {
     this.scrollIntoView({block: 'nearest', inline: 'nearest'});
   }
@@ -654,11 +739,13 @@ func resolveStepTarget(opCtx context.Context, step cua.Action, snapID string, sn
 		ReturnByValue:       boolPtr(true),
 	})
 	if err != nil || !remoteBoolTrue(callRes) {
+		releaseRemoteObject(opCtx, resNode.Object.ObjectID)
 		return resolvedTarget{}, fmt.Errorf("browser: stale ref @%s disappeared or detached", refKey)
 	}
 
 	liveBounds, err := queryElementBounds(opCtx, entry.backendID)
 	if err != nil || liveBounds.W <= 0 || liveBounds.H <= 0 {
+		releaseRemoteObject(opCtx, resNode.Object.ObjectID)
 		return resolvedTarget{}, fmt.Errorf("browser: stale ref @%s disappeared or detached", refKey)
 	}
 
@@ -758,6 +845,13 @@ func dispatchMouseWheel(opCtx context.Context, x, y, deltaX, deltaY float64) err
 	return opCtx.Err()
 }
 
+func releaseRemoteObject(opCtx context.Context, objID runtime.RemoteObjectID) {
+	if objID == "" {
+		return
+	}
+	_, _ = chromedp.Call(opCtx, runtime.ReleaseObject, runtime.ReleaseObjectParams{ObjectID: objID})
+}
+
 func resolveTargetObjectID(opCtx context.Context, target resolvedTarget) (runtime.RemoteObjectID, error) {
 	if target.hasRef && target.objectID != "" {
 		return target.objectID, nil
@@ -780,6 +874,9 @@ func fillElement(opCtx context.Context, target resolvedTarget, value string) err
 	if err != nil {
 		return err
 	}
+	if !target.hasRef {
+		defer releaseRemoteObject(opCtx, objID)
+	}
 	const fillJS = `function(val) {
   const el = this;
   if (!el || el === document.body && !el.isContentEditable) {
@@ -789,9 +886,12 @@ func fillElement(opCtx context.Context, target resolvedTarget, value string) err
   if (el.isContentEditable) {
     el.textContent = val;
   } else {
-    const proto = el.tagName === "TEXTAREA"
-      ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement && window.HTMLInputElement.prototype;
+    let proto = null;
+    if (el.tagName === "TEXTAREA") {
+      proto = window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
+    } else if (el.tagName === "INPUT") {
+      proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+    }
     const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
     if (desc && typeof desc.set === "function") {
       desc.set.call(el, val);
@@ -823,6 +923,9 @@ func selectOption(opCtx context.Context, target resolvedTarget, want string) err
 	objID, err := resolveTargetObjectID(opCtx, target)
 	if err != nil {
 		return err
+	}
+	if !target.hasRef {
+		defer releaseRemoteObject(opCtx, objID)
 	}
 	const selectJS = `function(want) {
   const el = this;
@@ -1003,8 +1106,14 @@ func parseKeyChord(spec string) (string, kb.Modifier, error) {
 	runes := []rune(rawKey)
 	if len(runes) == 1 {
 		r := runes[0]
-		if unicode.IsUpper(r) && mods == kb.ModifierNone {
-			mods |= kb.ModifierShift
+		if unicode.IsUpper(r) {
+			if mods == kb.ModifierNone {
+				mods |= kb.ModifierShift
+			} else if mods&kb.ModifierShift == 0 {
+				r = unicode.ToLower(r)
+			}
+		} else if unicode.IsLower(r) && mods&kb.ModifierShift != 0 {
+			r = unicode.ToUpper(r)
 		}
 		return string(r), mods, nil
 	}
