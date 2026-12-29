@@ -221,6 +221,7 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 		execOpts = append(execOpts,
 			chromedp.NoSandbox,
 			chromedp.DisableGPU,
+			chromedp.Flag("disable-dev-shm-usage", true),
 			chromedp.WindowSize(defaultViewportW, defaultViewportH),
 		)
 		if cfg.BinaryPath != "" {

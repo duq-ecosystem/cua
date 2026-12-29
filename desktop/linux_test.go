@@ -649,3 +649,20 @@ func TestLinuxWaitSettleFallbackUsesWindowDigest(t *testing.T) {
 		t.Fatalf("WaitSettle fallback failed: %v", err)
 	}
 }
+
+func TestATSPISupportsInterfaceIntrospection(t *testing.T) {
+	t.Parallel()
+
+	// Empty GetInterfaces falls back cleanly for minimal D-Bus stubs.
+	if !atspiSupportsInterface(nil, atspiIfaceAction) {
+		t.Fatal("expected nil interfaces to allow fallback query")
+	}
+	// Non-empty GetInterfaces gates Action/Value/Text queries so GTK atk-bridge never asserts on non-action containers.
+	containerIfaces := []string{atspiIfaceAccessible, atspiIfaceComponent}
+	if atspiSupportsInterface(containerIfaces, atspiIfaceAction) {
+		t.Fatal("expected container without Action interface to skip NActions query")
+	}
+	if !atspiSupportsInterface(containerIfaces, atspiIfaceComponent) {
+		t.Fatal("expected container with Component interface to allow GetExtents query")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -413,14 +414,33 @@ func (c *atspiClient) readNodeInfo(ctx context.Context, conn *dbus.Conn, ref ats
 		return info, nil
 	}
 
+	ifaces := getATSPIInterfaces(ctx, conn, ref)
 	info.Role = getATSPIRoleName(ctx, conn, ref)
 	info.Name = getATSPIStringProp(ctx, conn, ref, atspiIfaceAccessible, "Name")
-	info.NActions = int(getATSPIInt32Prop(ctx, conn, ref, atspiIfaceAction, "NActions"))
-	if bounds, err := getATSPIExtents(ctx, conn, ref); err == nil {
-		info.Bounds = bounds
+	if atspiSupportsInterface(ifaces, atspiIfaceAction) {
+		info.NActions = int(getATSPIInt32Prop(ctx, conn, ref, atspiIfaceAction, "NActions"))
 	}
-	info.Value = getATSPIValue(ctx, conn, ref, info.Role)
+	if atspiSupportsInterface(ifaces, atspiIfaceComponent) {
+		if bounds, err := getATSPIExtents(ctx, conn, ref); err == nil {
+			info.Bounds = bounds
+		}
+	}
+	info.Value = getATSPIValue(ctx, conn, ref, info.Role, ifaces)
 	return info, nil
+}
+
+func atspiSupportsInterface(ifaces []string, want string) bool {
+	return len(ifaces) == 0 || slices.Contains(ifaces, want)
+}
+
+func getATSPIInterfaces(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) []string {
+	var ifaces []string
+	if err := conn.Object(ref.Name, ref.Path).
+		CallWithContext(ctx, atspiIfaceAccessible+".GetInterfaces", 0).
+		Store(&ifaces); err != nil {
+		return nil
+	}
+	return ifaces
 }
 
 func getATSPIChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) ([]atspiObjRef, error) {
@@ -523,9 +543,9 @@ func getATSPIInt32Prop(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, if
 	return n
 }
 
-func getATSPIValue(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, rawRole string) string {
+func getATSPIValue(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, rawRole string, ifaces []string) string {
 	role := strings.ToLower(strings.TrimSpace(rawRole))
-	if isATSPITextRole(role) {
+	if isATSPITextRole(role) && atspiSupportsInterface(ifaces, atspiIfaceText) {
 		var text string
 		if err := conn.Object(ref.Name, ref.Path).
 			CallWithContext(ctx, atspiIfaceText+".GetText", 0, int32(0), int32(512)).
@@ -533,7 +553,7 @@ func getATSPIValue(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, rawRol
 			return text
 		}
 	}
-	if isATSPIValueRole(role) {
+	if isATSPIValueRole(role) && atspiSupportsInterface(ifaces, atspiIfaceValue) {
 		var v dbus.Variant
 		if err := conn.Object(ref.Name, ref.Path).
 			CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, atspiIfaceValue, "CurrentValue").
