@@ -29,7 +29,14 @@ jobs:
             fi
           done < <(git ls-files -z)
           exit "$failed"
-      - name: Run golangci-lint
+      - name: Run golangci-lint (Linux)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+      - name: Run golangci-lint (Windows)
+        env:
+          GOOS: windows
+          GOARCH: amd64
         uses: golangci/golangci-lint-action@v7
         with:
           version: v2.16.0
