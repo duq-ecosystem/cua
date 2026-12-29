@@ -59,6 +59,13 @@ func TestOpenReturnsErrNoDisplayWhenUnsetOrWhitespace(t *testing.T) {
 func TestATSPINodePruningAndStateDecoding(t *testing.T) {
 	t.Parallel()
 
+	// Pin official Freedesktop AtspiStateType enum values.
+	if atspiStateBitActive != 1 || atspiStateBitChecked != 4 || atspiStateBitEnabled != 8 ||
+		atspiStateBitFocused != 12 || atspiStateBitSelected != 23 || atspiStateBitSensitive != 24 ||
+		atspiStateBitShowing != 25 || atspiStateBitVisible != 30 {
+		t.Fatalf("AT-SPI2 state bit constants drifted from Freedesktop AtspiStateType spec")
+	}
+
 	mkStates := func(bits ...uint) []uint32 {
 		var w uint32
 		for _, b := range bits {

@@ -26,14 +26,14 @@ const (
 	atspiIfaceText       = "org.a11y.atspi.Text"
 	atspiIfaceValue      = "org.a11y.atspi.Value"
 
-	atspiStateBitActive    uint = 0
+	atspiStateBitActive    uint = 1
 	atspiStateBitChecked   uint = 4
-	atspiStateBitEnabled   uint = 7
-	atspiStateBitFocused   uint = 11
-	atspiStateBitSelected  uint = 21
-	atspiStateBitSensitive uint = 22
-	atspiStateBitShowing   uint = 23
-	atspiStateBitVisible   uint = 28
+	atspiStateBitEnabled   uint = 8
+	atspiStateBitFocused   uint = 12
+	atspiStateBitSelected  uint = 23
+	atspiStateBitSensitive uint = 24
+	atspiStateBitShowing   uint = 25
+	atspiStateBitVisible   uint = 30
 
 	maxATSPIDepth = 24
 	maxATSPINodes = 2500
@@ -107,8 +107,10 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
+		busObj := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus")
+		_ = busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "IsEnabled", dbus.MakeVariant(true)).Err
 		var resolved string
-		callErr := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus").
+		callErr := busObj.
 			CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).
 			Store(&resolved)
 		_ = sessionConn.Close()
@@ -181,7 +183,7 @@ func (c *atspiClient) elements(ctx context.Context, windowID string, targetBound
 		var elem rawElement
 		var keep, traverse bool
 
-		if frame.isRoot {
+		if frame.isRoot || (startIsRoot && frame.depth == 1) {
 			keep, traverse = false, true
 		} else {
 			info, err := c.readNodeInfo(ctx, conn, frame.ref)
@@ -425,7 +427,15 @@ func getATSPIChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) ([]
 	obj := conn.Object(ref.Name, ref.Path)
 	var children []atspiObjRef
 	if err := obj.CallWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0).Store(&children); err == nil {
-		return children, nil
+		valid := children[:0]
+		for _, ch := range children {
+			if ch.Name != "" && ch.Path != "" && ch.Path != atspiNullPath {
+				valid = append(valid, ch)
+			}
+		}
+		if len(valid) > 0 || len(children) == 0 {
+			return valid, nil
+		}
 	}
 
 	var countVar dbus.Variant
