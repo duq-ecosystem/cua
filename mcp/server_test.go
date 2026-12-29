@@ -91,6 +91,7 @@ type stubDesktop struct {
 	lastActVis   bool
 	actResult    cua.ActResult
 	actErr       error
+	calls        []string
 }
 
 func (d *stubDesktop) Windows(_ context.Context) ([]cuamcp.Window, error) {
@@ -103,6 +104,7 @@ func (d *stubDesktop) FocusWindow(_ context.Context, id string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.lastFocusID = id
+	d.calls = append(d.calls, "focus:"+id)
 	return d.focusErr
 }
 
@@ -119,6 +121,7 @@ func (d *stubDesktop) Act(_ context.Context, snapshotID string, steps []cua.Acti
 	d.lastActSnap = snapshotID
 	d.lastActSteps = slices.Clone(steps)
 	d.lastActVis = vision
+	d.calls = append(d.calls, "act")
 	return d.actResult, d.actErr
 }
 
@@ -543,5 +546,86 @@ func TestInvalidAndMissingArguments(t *testing.T) {
 	res = callTool(t, rawCS, "browser_snapshot", json.RawMessage(`{"vision":"not-a-bool"}`))
 	if !res.IsError {
 		t.Fatalf("expected IsError=true on malformed/type-mismatched JSON arguments")
+	}
+}
+
+func TestActionsAliasFocusAliasAndScreenActWindowID(t *testing.T) {
+	t.Parallel()
+
+	browser := &stubBrowser{
+		actResult: cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "b-snap-2"}},
+	}
+	desktop := &stubDesktop{
+		actResult: cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "d-snap-2"}},
+	}
+	cs, _ := connectTestServer(t, cuamcp.Config{Browser: browser, Desktop: desktop})
+
+	// 1. browser_tabs "action": "focus" alias
+	res := callTool(t, cs, "browser_tabs", map[string]any{"action": "focus", "tab_id": "t2"})
+	if res.IsError || browser.lastActiveID != "t2" {
+		t.Fatalf("browser_tabs focus failed: isErr=%v activeID=%q content=%v", res.IsError, browser.lastActiveID, res.Content)
+	}
+	res = callTool(t, cs, "browser_tabs", map[string]any{"action": "focus"})
+	if !res.IsError {
+		t.Fatalf("expected IsError=true for focus without tab_id")
+	}
+
+	// 2. browser_act accepts "actions" instead of "steps"
+	res = callTool(t, cs, "browser_act", map[string]any{
+		"tab_id":      "t1",
+		"snapshot_id": "b-snap-1",
+		"actions": []map[string]any{
+			{"kind": "click", "ref": "e3"},
+		},
+	})
+	if res.IsError {
+		t.Fatalf("browser_act with actions returned IsError: %v", res.Content)
+	}
+	if len(browser.lastActSteps) != 1 || browser.lastActSteps[0].Kind != cua.ActClick || browser.lastActSteps[0].Ref != "e3" {
+		t.Fatalf("unexpected browser.lastActSteps: %+v", browser.lastActSteps)
+	}
+
+	// 3. screen_act accepts "actions" and focuses "window_id" before calling Act
+	res = callTool(t, cs, "screen_act", map[string]any{
+		"window_id":   "w2",
+		"snapshot_id": "d-snap-1",
+		"actions": []map[string]any{
+			{"kind": "press", "key": "Enter"},
+		},
+	})
+	if res.IsError {
+		t.Fatalf("screen_act with actions and window_id returned IsError: %v", res.Content)
+	}
+	if len(desktop.lastActSteps) != 1 || desktop.lastActSteps[0].Kind != cua.ActPress || desktop.lastActSteps[0].Key != "Enter" {
+		t.Fatalf("unexpected desktop.lastActSteps: %+v", desktop.lastActSteps)
+	}
+	if !slices.Equal(desktop.calls, []string{"focus:w2", "act"}) {
+		t.Fatalf("desktop call order = %v, want [focus:w2 act]", desktop.calls)
+	}
+
+	// 4. screen_act propagates FocusWindow error without calling Act
+	desktop.calls = nil
+	desktop.focusErr = errors.New("window w-missing not found")
+	res = callTool(t, cs, "screen_act", map[string]any{
+		"window_id": "w-missing",
+		"actions":   []map[string]any{{"kind": "click", "x": 10, "y": 20}},
+	})
+	if !res.IsError {
+		t.Fatalf("expected IsError=true when FocusWindow fails")
+	}
+	texts, _ := extractTextsAndImages(res)
+	if len(texts) != 1 || !strings.Contains(texts[0], "window w-missing not found") {
+		t.Fatalf("unexpected FocusWindow error text: %v", texts)
+	}
+	if !slices.Equal(desktop.calls, []string{"focus:w-missing"}) {
+		t.Fatalf("desktop calls after FocusWindow error = %v, want [focus:w-missing]", desktop.calls)
+	}
+
+	// 5. Missing both steps and actions returns IsError=true
+	for _, tool := range []string{"browser_act", "screen_act"} {
+		res = callTool(t, cs, tool, map[string]any{})
+		if !res.IsError {
+			t.Fatalf("expected IsError=true for %s without steps or actions", tool)
+		}
 	}
 }

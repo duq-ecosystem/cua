@@ -4,6 +4,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"syscall"
 	"unsafe"
@@ -116,7 +117,8 @@ func sendWinInputs(inputs []winInput) error {
 	inserted := uint32(r1)
 	if inserted != uint32(len(inputs)) {
 		var err error
-		if errno, ok := callErr.(syscall.Errno); ok && errno != 0 {
+		var errno syscall.Errno
+		if errors.As(callErr, &errno) && errno != 0 {
 			err = errno
 		}
 		return formatSendInputError(inserted, len(inputs), err)
@@ -161,7 +163,7 @@ func (b *windowsBackend) ClickMouse(ctx context.Context, x, y int, button mouseB
 	}
 	inputs := make([]winInput, 0, 1+count*2)
 	inputs = append(inputs, mv)
-	for i := 0; i < count; i++ {
+	for range count {
 		inputs = append(inputs, makeMouseButtonInput(downFlag), makeMouseButtonInput(upFlag))
 	}
 	return sendWinInputs(inputs)
@@ -188,12 +190,12 @@ func (b *windowsBackend) DragMouse(ctx context.Context, fromX, fromY, toX, toY i
 	return sendWinInputs(inputs)
 }
 
-func (b *windowsBackend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY int) error {
+func (b *windowsBackend) ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var inputs []winInput
-	if x != 0 || y != 0 {
+	if move {
 		mv, err := makeMouseMoveInput(x, y)
 		if err != nil {
 			return err
@@ -202,10 +204,10 @@ func (b *windowsBackend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY i
 	}
 	if deltaY != 0 {
 		// Positive DeltaY scrolls down -> negative Win32 WHEEL_DELTA.
-		inputs = append(inputs, makeMouseWheelInput(mouseEventWheel, int32(-deltaY*winWheelDelta)))
+		inputs = append(inputs, makeMouseWheelInput(mouseEventWheel, win32WheelDelta(deltaY, true)))
 	}
 	if deltaX != 0 {
-		inputs = append(inputs, makeMouseWheelInput(mouseEventHWheel, int32(deltaX*winWheelDelta)))
+		inputs = append(inputs, makeMouseWheelInput(mouseEventHWheel, win32WheelDelta(deltaX, false)))
 	}
 	return sendWinInputs(inputs)
 }

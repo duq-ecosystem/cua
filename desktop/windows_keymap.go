@@ -2,10 +2,13 @@ package desktop
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"github.com/duq-ecosystem/cua"
 )
 
 const (
@@ -207,7 +210,7 @@ func splitKeyChordParts(chord string) ([]string, error) {
 	var parts []string
 	var cur strings.Builder
 	expectNext := false
-	for i := 0; i < len(chord); i++ {
+	for i := range len(chord) {
 		if chord[i] == '+' {
 			if cur.Len() == 0 {
 				// Handle trailing literal '+' in e.g. "Ctrl++".
@@ -406,4 +409,63 @@ func swizzleBGRAToRGBA(dst, src []byte) {
 		dst[i+2] = src[i+0]
 		dst[i+3] = 0xFF
 	}
+}
+
+type uiaElementIdentity struct {
+	runtimeID    []int32
+	role         string
+	name         string
+	automationID string
+	bounds       cua.Rect
+}
+
+func matchUIAIdentity(target uiaElementIdentity, candidates []uiaElementIdentity) (cua.Rect, bool) {
+	if len(target.runtimeID) > 0 {
+		for _, cand := range candidates {
+			if slices.Equal(cand.runtimeID, target.runtimeID) {
+				return cand.bounds, true
+			}
+		}
+		return cua.Rect{}, false
+	}
+
+	const maxDistSq = 64 * 64
+	bestIdx := -1
+	bestDist := maxDistSq + 1
+	cx0 := target.bounds.X + target.bounds.W/2
+	cy0 := target.bounds.Y + target.bounds.H/2
+	for i, cand := range candidates {
+		if cand.role != target.role || cand.name != target.name || cand.automationID != target.automationID {
+			continue
+		}
+		dx := (cand.bounds.X + cand.bounds.W/2) - cx0
+		dy := (cand.bounds.Y + cand.bounds.H/2) - cy0
+		dist := dx*dx + dy*dy
+		if dist <= maxDistSq && (bestIdx < 0 || dist < bestDist) {
+			bestDist = dist
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return cua.Rect{}, false
+	}
+	return candidates[bestIdx].bounds, true
+}
+
+func win32WheelDelta(delta int, invert bool) int32 {
+	if delta == 0 {
+		return 0
+	}
+	absDelta := delta
+	if absDelta < 0 {
+		absDelta = -absDelta
+	}
+	units := delta
+	if absDelta < 120 {
+		units = delta * 120
+	}
+	if invert {
+		return int32(-units)
+	}
+	return int32(units)
 }

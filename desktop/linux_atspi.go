@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/godbus/dbus/v5"
@@ -318,6 +319,65 @@ func (c *atspiClient) focusWindow(ctx context.Context, id string) error {
 	return nil
 }
 
+func (c *atspiClient) waitSettle(ctx context.Context, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return nil
+	}
+
+	conn, err := c.connection(ctx)
+	if err != nil {
+		return err
+	}
+
+	sigCh := make(chan *dbus.Signal, 32)
+	conn.Signal(sigCh)
+	defer conn.RemoveSignal(sigCh)
+
+	for _, iface := range []string{"org.a11y.atspi.Event.Object", "org.a11y.atspi.Event.Window"} {
+		matchOpts := []dbus.MatchOption{dbus.WithMatchInterface(iface)}
+		if err := conn.AddMatchSignalContext(ctx, matchOpts...); err != nil {
+			return err
+		}
+		defer func(opts []dbus.MatchOption) {
+			_ = conn.RemoveMatchSignalContext(context.Background(), opts...)
+		}(matchOpts)
+	}
+
+	quiet := min(100*time.Millisecond, max(time.Millisecond, timeout/4))
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	quietTimer := time.NewTimer(quiet)
+	defer quietTimer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return nil
+		case <-quietTimer.C:
+			return nil
+		case sig, ok := <-sigCh:
+			if !ok {
+				return errors.New("cua/desktop: AT-SPI2 D-Bus connection closed")
+			}
+			if sig == nil || !strings.HasPrefix(sig.Name, "org.a11y.atspi.Event.") {
+				continue
+			}
+			if !quietTimer.Stop() {
+				select {
+				case <-quietTimer.C:
+				default:
+				}
+			}
+			quietTimer.Reset(quiet)
+		}
+	}
+}
+
 func (c *atspiClient) verifyNode(ctx context.Context, busName string, objPath dbus.ObjectPath) (cua.Rect, bool) {
 	conn, err := c.connection(ctx)
 	if err != nil {
@@ -378,7 +438,7 @@ func getATSPIChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) ([]
 	}
 
 	out := make([]atspiObjRef, 0, min(int(count), maxATSPINodes))
-	for i := int32(0); i < count; i++ {
+	for i := range count {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

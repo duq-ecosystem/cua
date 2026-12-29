@@ -155,7 +155,7 @@ func registerBrowserTools(server *sdk.Server, backend BrowserBackend) {
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type":        "string",
-					"enum":        []string{"list", "open", "activate", "close"},
+					"enum":        []string{"list", "open", "activate", "focus", "close"},
 					"description": "Tab operation to perform (defaults to list, or open when url is provided).",
 				},
 				"url": map[string]any{
@@ -164,7 +164,7 @@ func registerBrowserTools(server *sdk.Server, backend BrowserBackend) {
 				},
 				"tab_id": map[string]any{
 					"type":        "string",
-					"description": "Target tab identifier when action is activate or close.",
+					"description": "Target tab identifier when action is activate, focus, or close.",
 				},
 			},
 			"additionalProperties": false,
@@ -219,12 +219,17 @@ func registerBrowserTools(server *sdk.Server, backend BrowserBackend) {
 					"items":       actionStepSchema(),
 					"description": "Ordered sequence of actions to execute.",
 				},
+				"actions": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"items":       actionStepSchema(),
+					"description": "Alias for steps: ordered sequence of actions to execute.",
+				},
 				"vision": map[string]any{
 					"type":        "boolean",
 					"description": "Include a post-action JPEG screenshot in the result.",
 				},
 			},
-			"required":             []string{"steps"},
 			"additionalProperties": false,
 		},
 	}, handleBrowserAct(backend))
@@ -290,6 +295,10 @@ func registerDesktopTools(server *sdk.Server, backend DesktopBackend) {
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"window_id": map[string]any{
+					"type":        "string",
+					"description": "Optional window identifier to focus before executing actions.",
+				},
 				"snapshot_id": map[string]any{
 					"type":        "string",
 					"description": "Snapshot identifier that element refs in steps refer to.",
@@ -300,12 +309,17 @@ func registerDesktopTools(server *sdk.Server, backend DesktopBackend) {
 					"items":       actionStepSchema(),
 					"description": "Ordered sequence of actions to execute.",
 				},
+				"actions": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"items":       actionStepSchema(),
+					"description": "Alias for steps: ordered sequence of actions to execute.",
+				},
 				"vision": map[string]any{
 					"type":        "boolean",
 					"description": "Include a post-action JPEG screenshot in the result.",
 				},
 			},
-			"required":             []string{"steps"},
 			"additionalProperties": false,
 		},
 	}, handleScreenAct(backend))
@@ -402,9 +416,9 @@ func handleBrowserTabs(backend BrowserBackend) sdk.ToolHandler {
 				return errorResult(err), nil
 			}
 			return textResult(formatTab(tab)), nil
-		case "activate":
+		case "activate", "focus":
 			if strings.TrimSpace(args.TabID) == "" {
-				return errorResult(fmt.Errorf("browser_tabs: tab_id is required when action is activate")), nil
+				return errorResult(fmt.Errorf("browser_tabs: tab_id is required when action is %s", action)), nil
 			}
 			if err := backend.ActivateTab(ctx, args.TabID); err != nil {
 				return errorResult(err), nil
@@ -456,6 +470,7 @@ type browserActArgs struct {
 	TabID      string       `json:"tab_id"`
 	SnapshotID string       `json:"snapshot_id"`
 	Steps      []cua.Action `json:"steps"`
+	Actions    []cua.Action `json:"actions"`
 	Vision     bool         `json:"vision"`
 }
 
@@ -465,11 +480,15 @@ func handleBrowserAct(backend BrowserBackend) sdk.ToolHandler {
 		if err := decodeArgs(req, &args); err != nil {
 			return errorResult(err), nil
 		}
-		if len(args.Steps) == 0 {
-			return errorResult(fmt.Errorf("browser_act: steps must contain at least one action")), nil
+		steps := args.Steps
+		if len(steps) == 0 {
+			steps = args.Actions
+		}
+		if len(steps) == 0 {
+			return errorResult(fmt.Errorf("browser_act: steps or actions must contain at least one action")), nil
 		}
 
-		res, err := backend.Act(ctx, args.TabID, args.SnapshotID, args.Steps, args.Vision, cua.Hooks{})
+		res, err := backend.Act(ctx, args.TabID, args.SnapshotID, steps, args.Vision, cua.Hooks{})
 		return actResult(res, args.Vision, err), nil
 	}
 }
@@ -548,8 +567,10 @@ func handleScreenSnapshot(backend DesktopBackend) sdk.ToolHandler {
 }
 
 type screenActArgs struct {
+	WindowID   string       `json:"window_id"`
 	SnapshotID string       `json:"snapshot_id"`
 	Steps      []cua.Action `json:"steps"`
+	Actions    []cua.Action `json:"actions"`
 	Vision     bool         `json:"vision"`
 }
 
@@ -559,11 +580,20 @@ func handleScreenAct(backend DesktopBackend) sdk.ToolHandler {
 		if err := decodeArgs(req, &args); err != nil {
 			return errorResult(err), nil
 		}
-		if len(args.Steps) == 0 {
-			return errorResult(fmt.Errorf("screen_act: steps must contain at least one action")), nil
+		steps := args.Steps
+		if len(steps) == 0 {
+			steps = args.Actions
+		}
+		if len(steps) == 0 {
+			return errorResult(fmt.Errorf("screen_act: steps or actions must contain at least one action")), nil
+		}
+		if wid := strings.TrimSpace(args.WindowID); wid != "" {
+			if err := backend.FocusWindow(ctx, wid); err != nil {
+				return errorResult(err), nil
+			}
 		}
 
-		res, err := backend.Act(ctx, args.SnapshotID, args.Steps, args.Vision, cua.Hooks{})
+		res, err := backend.Act(ctx, args.SnapshotID, steps, args.Vision, cua.Hooks{})
 		return actResult(res, args.Vision, err), nil
 	}
 }

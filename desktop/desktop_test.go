@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +27,10 @@ type recordedDrag struct {
 }
 
 type recordedScroll struct {
-	x, y, deltaX, deltaY int
+	x, y   int
+	move   bool
+	deltaX int
+	deltaY int
 }
 
 type fakePlatformBackend struct {
@@ -55,7 +59,8 @@ type fakePlatformBackend struct {
 	typed   []string
 	pressed []string
 
-	onClick func(b *fakePlatformBackend, x, y int, button mouseButton, count int)
+	onClick     func(b *fakePlatformBackend, x, y int, button mouseButton, count int)
+	settleProbe func(context.Context) (uint64, error)
 }
 
 func (b *fakePlatformBackend) Windows(_ context.Context) ([]Window, error) {
@@ -134,10 +139,13 @@ func (b *fakePlatformBackend) DragMouse(_ context.Context, fromX, fromY, toX, to
 	return nil
 }
 
-func (b *fakePlatformBackend) ScrollMouse(_ context.Context, x, y, deltaX, deltaY int) error {
+func (b *fakePlatformBackend) ScrollMouse(_ context.Context, x, y int, move bool, deltaX, deltaY int) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.scrolls = append(b.scrolls, recordedScroll{x: x, y: y, deltaX: deltaX, deltaY: deltaY})
+	b.scrolls = append(b.scrolls, recordedScroll{x: x, y: y, move: move, deltaX: deltaX, deltaY: deltaY})
+	if move {
+		b.cursorX, b.cursorY, b.cursorOK = x, y, true
+	}
 	return nil
 }
 
@@ -155,6 +163,13 @@ func (b *fakePlatformBackend) PressKey(_ context.Context, key string) error {
 	return nil
 }
 
+func (b *fakePlatformBackend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
+	b.mu.Lock()
+	probe := b.settleProbe
+	b.mu.Unlock()
+	return probeSettle(ctx, timeout, 0, probe)
+}
+
 func (b *fakePlatformBackend) CursorPos() (int, int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -167,8 +182,8 @@ func (b *fakePlatformBackend) Close() error {
 
 func solidImage(w, h int, c color.RGBA) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			img.SetRGBA(x, y, c)
 		}
 	}
@@ -295,7 +310,7 @@ func TestSnapshotCacheEviction32(t *testing.T) {
 	drv := newDriver(backend)
 
 	var firstID string
-	for i := 0; i < maxCachedSnapshots+1; i++ {
+	for i := range maxCachedSnapshots + 1 {
 		snap, err := drv.Snapshot(ctx, SnapshotOptions{})
 		if err != nil {
 			t.Fatalf("Snapshot %d failed: %v", i, err)
@@ -572,7 +587,7 @@ func TestActAllActionKindsAndUnsupported(t *testing.T) {
 	if len(backend.drags) != 1 || backend.drags[0] != (recordedDrag{70, 80, 120, 140}) {
 		t.Fatalf("unexpected drags: %+v", backend.drags)
 	}
-	if len(backend.scrolls) != 1 || backend.scrolls[0] != (recordedScroll{120, 140, 1, -3}) {
+	if len(backend.scrolls) != 1 || backend.scrolls[0] != (recordedScroll{x: 120, y: 140, move: true, deltaX: 1, deltaY: -3}) {
 		t.Fatalf("unexpected scrolls: %+v", backend.scrolls)
 	}
 	if wantPressed := []string{"Ctrl+a", "BackSpace", "Tab", "Return"}; strings.Join(backend.pressed, ",") != strings.Join(wantPressed, ",") {
@@ -603,6 +618,97 @@ func TestActWaitSettleRespectsContextCancel(t *testing.T) {
 	res, err := drv.Act(ctx, "", []cua.Action{{Kind: cua.ActWaitSettle, TimeoutMs: 10000}}, false, cua.Hooks{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v (res=%+v)", err, res)
+	}
+}
+
+func TestActScrollUpdatesCursorDriftBaselineBeforeNextStep(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	backend := &fakePlatformBackend{
+		cursorX:  10,
+		cursorY:  10,
+		cursorOK: true,
+		elements: []rawElement{
+			{Role: "list", Name: "Feed", Bounds: cua.Rect{X: 400, Y: 300, W: 80, H: 40}},
+			{Role: "button", Name: "Next", Bounds: cua.Rect{X: 500, Y: 300, W: 80, H: 40}},
+		},
+	}
+
+	drv := newDriver(backend)
+	snap, err := drv.Snapshot(ctx, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+
+	res, err := drv.Act(ctx, snap.ID, []cua.Action{
+		{Kind: cua.ActScroll, Ref: "e1", DeltaY: 3},
+		{Kind: cua.ActClick, Ref: "e2"},
+	}, false, cua.Hooks{})
+	if err != nil {
+		t.Fatalf("Act failed: %v", err)
+	}
+	if res.Completed != 2 || res.Interrupted {
+		t.Fatalf("expected Completed=2 and Interrupted=false, got %+v", res)
+	}
+	if len(backend.scrolls) != 1 || backend.scrolls[0] != (recordedScroll{x: 440, y: 320, move: true, deltaY: 3}) {
+		t.Fatalf("unexpected scroll record: %+v", backend.scrolls)
+	}
+	if len(backend.clicks) != 1 || backend.clicks[0].x != 540 || backend.clicks[0].y != 320 {
+		t.Fatalf("unexpected clicks: %+v", backend.clicks)
+	}
+
+	// Scroll without Ref or (X, Y) must pass move == false and leave cursor untouched.
+	res2, err := drv.Act(ctx, snap.ID, []cua.Action{
+		{Kind: cua.ActScroll, DeltaY: 3},
+	}, false, cua.Hooks{})
+	if err != nil {
+		t.Fatalf("Act scroll without target failed: %v", err)
+	}
+	if res2.Completed != 1 || res2.Interrupted {
+		t.Fatalf("expected Completed=1 and Interrupted=false, got %+v", res2)
+	}
+	if len(backend.scrolls) != 2 || backend.scrolls[1].move {
+		t.Fatalf("expected move == false for untargeted scroll, got %+v", backend.scrolls)
+	}
+	if cx, cy, ok := drv.CursorPos(); !ok || cx != 540 || cy != 320 {
+		t.Fatalf("expected cursor untouched at (540, 320), got (%d, %d, %v)", cx, cy, ok)
+	}
+}
+
+func TestActWaitSettleReturnsEarlyOnQuiescence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	var calls atomic.Int32
+	backend := &fakePlatformBackend{
+		settleProbe: func(context.Context) (uint64, error) {
+			switch calls.Add(1) {
+			case 1:
+				return 1, nil
+			case 2:
+				return 2, nil
+			default:
+				return 3, nil
+			}
+		},
+	}
+
+	drv := newDriver(backend)
+	start := time.Now()
+	res, err := drv.Act(ctx, "", []cua.Action{{Kind: cua.ActWaitSettle, TimeoutMs: 5000}}, false, cua.Hooks{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Act failed: %v", err)
+	}
+	if res.Completed != 1 || res.Interrupted {
+		t.Fatalf("expected Completed=1 and Interrupted=false, got %+v", res)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("expected early quiescence return in < 1s, took %v", elapsed)
+	}
+	if got := calls.Load(); got < 4 {
+		t.Fatalf("expected at least 4 probe samples (2 mutations + stable match), got %d", got)
 	}
 }
 
@@ -658,11 +764,11 @@ func TestCursorDriftGuardMethodsAndConcurrency(t *testing.T) {
 
 	// Verify thread safety under -race.
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			for j := 0; j < 25; j++ {
+			for j := range 25 {
 				guard.Record(n+j, n+j)
 				_, _ = guard.ShouldInterrupt()
 				guard.SeedFromCursor()

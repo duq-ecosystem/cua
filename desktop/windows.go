@@ -4,12 +4,16 @@ package desktop
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/duq-ecosystem/cua"
@@ -233,7 +237,7 @@ func queryWindowAppName(hwnd uintptr) string {
 	if hProc == 0 {
 		return ""
 	}
-	defer procCloseHandle.Call(hProc)
+	defer func() { _, _, _ = procCloseHandle.Call(hProc) }()
 
 	var pathBuf [1024]uint16
 	size := uint32(len(pathBuf))
@@ -273,4 +277,69 @@ func (b *windowsBackend) FocusWindow(ctx context.Context, id string) error {
 		return fmt.Errorf("cua/desktop: window %q does not exist", id)
 	}
 	return nil
+}
+
+func (b *windowsBackend) WaitSettle(ctx context.Context, windowID string, timeout time.Duration) error {
+	return probeSettle(ctx, timeout, min(80*time.Millisecond, max(time.Millisecond, timeout/4)), b.uiDigest(windowID))
+}
+
+func (b *windowsBackend) uiDigest(windowID string) func(context.Context) (uint64, error) {
+	return func(ctx context.Context) (uint64, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		fgHWND, _, _ := procGetForegroundWindow.Call()
+		wins, err := b.Windows(ctx)
+		if err != nil {
+			return 0, err
+		}
+
+		h := fnv.New64a()
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(fgHWND))
+		_, _ = h.Write(buf[:])
+		for _, w := range wins {
+			_, _ = h.Write([]byte(w.ID))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(w.Title))
+			_, _ = h.Write([]byte{0})
+			writeHashRect(h, &buf, w.Bounds)
+		}
+
+		scopeWin := windowID
+		if scopeWin == "" && fgHWND != 0 {
+			scopeWin = fmt.Sprintf("0x%x", fgHWND)
+		}
+		if scopeWin != "" {
+			idents, err := b.queryUIAIdentities(ctx, scopeWin)
+			if err != nil {
+				return 0, err
+			}
+			for _, ident := range idents {
+				_, _ = h.Write([]byte(ident.role))
+				_, _ = h.Write([]byte{0})
+				_, _ = h.Write([]byte(ident.name))
+				_, _ = h.Write([]byte{0})
+				_, _ = h.Write([]byte(ident.automationID))
+				_, _ = h.Write([]byte{0})
+				writeHashRect(h, &buf, ident.bounds)
+				for _, r := range ident.runtimeID {
+					binary.LittleEndian.PutUint32(buf[:4], uint32(r))
+					_, _ = h.Write(buf[:4])
+				}
+			}
+		}
+		return h.Sum64(), nil
+	}
+}
+
+func writeHashRect(h hash.Hash64, buf *[8]byte, r cua.Rect) {
+	binary.LittleEndian.PutUint32(buf[:4], uint32(r.X))
+	_, _ = h.Write(buf[:4])
+	binary.LittleEndian.PutUint32(buf[:4], uint32(r.Y))
+	_, _ = h.Write(buf[:4])
+	binary.LittleEndian.PutUint32(buf[:4], uint32(r.W))
+	_, _ = h.Write(buf[:4])
+	binary.LittleEndian.PutUint32(buf[:4], uint32(r.H))
+	_, _ = h.Write(buf[:4])
 }

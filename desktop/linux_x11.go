@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/jezek/xgb"
@@ -21,6 +23,18 @@ import (
 type keyBinding struct {
 	keycode xproto.Keycode
 	shift   bool
+}
+
+const maxX11ScratchPoolSize = 8
+
+type x11ScratchPool struct {
+	perKC    int
+	pool     []xproto.Keycode
+	origRows map[xproto.Keycode][]xproto.Keysym
+	symToKC  map[xproto.Keysym]xproto.Keycode
+	kcToSym  map[xproto.Keycode]xproto.Keysym
+	modified map[xproto.Keycode]bool
+	next     int
 }
 
 type linuxX11Backend struct {
@@ -35,9 +49,9 @@ type linuxX11Backend struct {
 	atomWMName          xproto.Atom
 	atomWMClass         xproto.Atom
 
-	keyMu          sync.Mutex
-	keymap         map[xproto.Keysym]keyBinding
-	scratchKeycode xproto.Keycode
+	keyMu   sync.Mutex
+	keymap  map[xproto.Keysym]keyBinding
+	scratch *x11ScratchPool
 }
 
 func openX11Backend(display string) (*linuxX11Backend, error) {
@@ -98,8 +112,21 @@ func internX11Atom(conn *xgb.Conn, name string) (xproto.Atom, error) {
 }
 
 func (b *linuxX11Backend) Close() error {
-	if b.conn != nil {
-		b.conn.Close()
+	b.keyMu.Lock()
+	if b.conn != nil && b.scratch != nil {
+		b.scratch.restore(
+			func(kc xproto.Keycode, perKC int, row []xproto.Keysym) {
+				_ = xproto.ChangeKeyboardMapping(b.conn, 1, kc, byte(perKC), row)
+			},
+			b.conn.Sync,
+		)
+	}
+	conn := b.conn
+	b.conn = nil
+	b.keyMu.Unlock()
+
+	if conn != nil {
+		conn.Close()
 	}
 	return nil
 }
@@ -352,10 +379,10 @@ func decodeX11ZPixmap(data []byte, w, h, bpp int) (*image.RGBA, error) {
 	}
 
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
+	for y := range h {
 		srcRow := y * stride
 		dstRow := y * img.Stride
-		for x := 0; x < w; x++ {
+		for x := range w {
 			s := srcRow + x*bytesPerPixel
 			d := dstRow + x*4
 			img.Pix[d+0] = data[s+2] // R
@@ -389,7 +416,7 @@ func (b *linuxX11Backend) ClickMouse(ctx context.Context, x, y int, button mouse
 	}
 
 	b.fakeMotion(x, y)
-	for i := 0; i < count; i++ {
+	for range count {
 		b.fakeButton(btnCode, true)
 		b.fakeButton(btnCode, false)
 	}
@@ -409,11 +436,11 @@ func (b *linuxX11Backend) DragMouse(ctx context.Context, fromX, fromY, toX, toY 
 	return nil
 }
 
-func (b *linuxX11Backend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY int) error {
+func (b *linuxX11Backend) ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if x != 0 || y != 0 {
+	if move {
 		b.fakeMotion(x, y)
 	}
 
@@ -424,7 +451,7 @@ func (b *linuxX11Backend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY 
 			btn = 4 // scroll up
 			n = -vSteps
 		}
-		for i := 0; i < n; i++ {
+		for range n {
 			b.fakeButton(btn, true)
 			b.fakeButton(btn, false)
 		}
@@ -437,7 +464,7 @@ func (b *linuxX11Backend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY 
 			btn = 6 // scroll left
 			n = -hSteps
 		}
-		for i := 0; i < n; i++ {
+		for range n {
 			b.fakeButton(btn, true)
 			b.fakeButton(btn, false)
 		}
@@ -457,6 +484,9 @@ func (b *linuxX11Backend) TypeText(ctx context.Context, text string) error {
 
 	b.keyMu.Lock()
 	defer b.keyMu.Unlock()
+	if b.conn == nil {
+		return errors.New("cua/desktop: X11 connection closed")
+	}
 
 	if err := b.ensureKeymapLocked(); err != nil {
 		return err
@@ -489,6 +519,9 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 
 	b.keyMu.Lock()
 	defer b.keyMu.Unlock()
+	if b.conn == nil {
+		return errors.New("cua/desktop: X11 connection closed")
+	}
 
 	if err := b.ensureKeymapLocked(); err != nil {
 		return err
@@ -513,6 +546,10 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 	}
 	b.conn.Sync()
 	return nil
+}
+
+func (b *linuxX11Backend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
+	return probeSettle(ctx, timeout, 0, nil)
 }
 
 func (b *linuxX11Backend) CursorPos() (int, int, bool) {
@@ -562,14 +599,23 @@ func (b *linuxX11Backend) ensureKeymapLocked() error {
 		return errors.New("cua/desktop: empty X11 keyboard mapping")
 	}
 
+	km, scratch := buildX11Keymap(minKC, maxKC, perKC, rep.Keysyms)
+	b.keymap = km
+	b.scratch = scratch
+	return nil
+}
+
+func buildX11Keymap(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Keysym) (map[xproto.Keysym]keyBinding, *x11ScratchPool) {
 	km := make(map[xproto.Keysym]keyBinding)
-	var unusedKC xproto.Keycode
+	pool := make([]xproto.Keycode, 0, maxX11ScratchPoolSize)
+	origRows := make(map[xproto.Keycode][]xproto.Keysym, maxX11ScratchPoolSize)
+
 	for kc := int(minKC); kc <= int(maxKC); kc++ {
 		base := (kc - int(minKC)) * perKC
-		if base+perKC > len(rep.Keysyms) {
+		if base+perKC > len(keysyms) {
 			break
 		}
-		row := rep.Keysyms[base : base+perKC]
+		row := keysyms[base : base+perKC]
 		empty := true
 		for _, s := range row {
 			if s != 0 {
@@ -578,7 +624,11 @@ func (b *linuxX11Backend) ensureKeymapLocked() error {
 			}
 		}
 		if empty {
-			unusedKC = xproto.Keycode(kc)
+			if len(pool) < maxX11ScratchPoolSize {
+				code := xproto.Keycode(kc)
+				pool = append(pool, code)
+				origRows[code] = append([]xproto.Keysym(nil), row...)
+			}
 			continue
 		}
 		if row[0] != 0 {
@@ -592,12 +642,101 @@ func (b *linuxX11Backend) ensureKeymapLocked() error {
 			}
 		}
 	}
-	if unusedKC == 0 {
-		unusedKC = maxKC
+
+	if len(pool) == 0 {
+		pool = []xproto.Keycode{maxKC}
+		base := (int(maxKC) - int(minKC)) * perKC
+		if base >= 0 && base+perKC <= len(keysyms) {
+			origRows[maxKC] = append([]xproto.Keysym(nil), keysyms[base:base+perKC]...)
+		} else {
+			origRows[maxKC] = make([]xproto.Keysym, perKC)
+		}
 	}
-	b.keymap = km
-	b.scratchKeycode = unusedKC
-	return nil
+
+	return km, &x11ScratchPool{
+		perKC:    perKC,
+		pool:     pool,
+		origRows: origRows,
+		symToKC:  make(map[xproto.Keysym]xproto.Keycode, len(pool)),
+		kcToSym:  make(map[xproto.Keycode]xproto.Keysym, len(pool)),
+		modified: make(map[xproto.Keycode]bool, len(pool)),
+	}
+}
+
+func (p *x11ScratchPool) resolve(
+	sym xproto.Keysym,
+	changeFn func(kc xproto.Keycode, perKC int, row []xproto.Keysym),
+	syncFn func(),
+) (keyBinding, error) {
+	if p == nil || len(p.pool) == 0 || p.perKC <= 0 {
+		return keyBinding{}, fmt.Errorf("cua/desktop: unmapped X11 keysym 0x%x", uint32(sym))
+	}
+	if kc, ok := p.symToKC[sym]; ok {
+		return keyBinding{keycode: kc, shift: false}, nil
+	}
+
+	slot := p.pool[p.next%len(p.pool)]
+	p.next++
+
+	if oldSym, hadOld := p.kcToSym[slot]; hadOld {
+		if syncFn != nil {
+			syncFn()
+		}
+		delete(p.symToKC, oldSym)
+	}
+
+	row := make([]xproto.Keysym, p.perKC)
+	row[0] = sym
+	if p.perKC > 1 {
+		row[1] = sym
+	}
+
+	if changeFn != nil {
+		changeFn(slot, p.perKC, row)
+	}
+	if syncFn != nil {
+		syncFn()
+	}
+
+	p.symToKC[sym] = slot
+	p.kcToSym[slot] = sym
+	p.modified[slot] = true
+	return keyBinding{keycode: slot, shift: false}, nil
+}
+
+func (p *x11ScratchPool) restore(
+	changeFn func(kc xproto.Keycode, perKC int, row []xproto.Keysym),
+	syncFn func(),
+) {
+	if p == nil || len(p.modified) == 0 || p.perKC <= 0 {
+		return
+	}
+	keys := make([]xproto.Keycode, 0, len(p.modified))
+	for kc, mod := range p.modified {
+		if mod {
+			keys = append(keys, kc)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	slices.Sort(keys)
+	for _, kc := range keys {
+		origRow, ok := p.origRows[kc]
+		if !ok || len(origRow) != p.perKC {
+			origRow = make([]xproto.Keysym, p.perKC)
+		}
+		if changeFn != nil {
+			changeFn(kc, p.perKC, origRow)
+		}
+	}
+	if syncFn != nil {
+		syncFn()
+	}
+	clear(p.modified)
+	clear(p.symToKC)
+	clear(p.kcToSym)
+	p.next = 0
 }
 
 func (b *linuxX11Backend) resolveKeysymLocked(sym xproto.Keysym) (keyBinding, error) {
@@ -607,12 +746,13 @@ func (b *linuxX11Backend) resolveKeysymLocked(sym xproto.Keysym) (keyBinding, er
 	if binding, ok := b.keymap[sym]; ok {
 		return binding, nil
 	}
-	if b.scratchKeycode == 0 {
-		return keyBinding{}, fmt.Errorf("cua/desktop: unmapped X11 keysym 0x%x", uint32(sym))
-	}
-	_ = xproto.ChangeKeyboardMapping(b.conn, 1, b.scratchKeycode, 2, []xproto.Keysym{sym, sym})
-	b.conn.Sync()
-	return keyBinding{keycode: b.scratchKeycode, shift: false}, nil
+	return b.scratch.resolve(
+		sym,
+		func(kc xproto.Keycode, perKC int, row []xproto.Keysym) {
+			_ = xproto.ChangeKeyboardMapping(b.conn, 1, kc, byte(perKC), row)
+		},
+		b.conn.Sync,
+	)
 }
 
 func (b *linuxX11Backend) tapKeyLocked(modCodes []xproto.Keycode, binding keyBinding) error {

@@ -21,9 +21,15 @@ var (
 	procCoUninitialize   = ole32DLL.NewProc("CoUninitialize")
 	procCoCreateInstance = ole32DLL.NewProc("CoCreateInstance")
 
-	procSysStringLen  = oleaut32DLL.NewProc("SysStringLen")
-	procSysFreeString = oleaut32DLL.NewProc("SysFreeString")
-	procVariantClear  = oleaut32DLL.NewProc("VariantClear")
+	procSysStringLen          = oleaut32DLL.NewProc("SysStringLen")
+	procSysFreeString         = oleaut32DLL.NewProc("SysFreeString")
+	procVariantClear          = oleaut32DLL.NewProc("VariantClear")
+	procSafeArrayGetDim       = oleaut32DLL.NewProc("SafeArrayGetDim")
+	procSafeArrayGetLBound    = oleaut32DLL.NewProc("SafeArrayGetLBound")
+	procSafeArrayGetUBound    = oleaut32DLL.NewProc("SafeArrayGetUBound")
+	procSafeArrayAccessData   = oleaut32DLL.NewProc("SafeArrayAccessData")
+	procSafeArrayUnaccessData = oleaut32DLL.NewProc("SafeArrayUnaccessData")
+	procSafeArrayDestroy      = oleaut32DLL.NewProc("SafeArrayDestroy")
 )
 
 const (
@@ -37,6 +43,7 @@ const (
 	treeScopeDescendants int32 = 4
 	treeScopeSubtree     int32 = 7
 
+	uiaPropRuntimeID          int32 = 30000
 	uiaPropBoundingRectangle  int32 = 30001
 	uiaPropControlType        int32 = 30003
 	uiaPropName               int32 = 30005
@@ -48,8 +55,9 @@ const (
 	uiaPropValueValue         int32 = 30045
 	uiaPropToggleState        int32 = 30086
 
-	vtI4   uint16 = 3
-	vtBSTR uint16 = 8
+	vtI4    uint16 = 3
+	vtBSTR  uint16 = 8
+	vtArray uint16 = 0x2000
 )
 
 type comGUID struct {
@@ -120,7 +128,7 @@ func readAndFreeBSTR(bstr *uint16) string {
 	if bstr == nil {
 		return ""
 	}
-	defer procSysFreeString.Call(uintptr(unsafe.Pointer(bstr)))
+	defer func() { _, _, _ = procSysFreeString.Call(uintptr(unsafe.Pointer(bstr))) }()
 	return decodeBSTR(bstr)
 }
 
@@ -134,6 +142,40 @@ func readVariantBSTR(v *winVariant) string {
 
 func clearVariant(v *winVariant) {
 	_, _, _ = procVariantClear.Call(uintptr(unsafe.Pointer(v)))
+}
+
+func readSafeArrayInt32(psa uintptr) []int32 {
+	if psa == 0 {
+		return nil
+	}
+	dim, _, _ := procSafeArrayGetDim.Call(psa)
+	if uint32(dim) != 1 {
+		return nil
+	}
+	var lbound, ubound int32
+	hr, _, _ := procSafeArrayGetLBound.Call(psa, 1, uintptr(unsafe.Pointer(&lbound)))
+	if !hresultSucceeded(hr) {
+		return nil
+	}
+	hr, _, _ = procSafeArrayGetUBound.Call(psa, 1, uintptr(unsafe.Pointer(&ubound)))
+	if !hresultSucceeded(hr) || ubound < lbound {
+		return nil
+	}
+	count := int(ubound) - int(lbound) + 1
+	if count <= 0 {
+		return nil
+	}
+	var dataPtr *int32
+	hr, _, _ = procSafeArrayAccessData.Call(psa, uintptr(unsafe.Pointer(&dataPtr)))
+	if !hresultSucceeded(hr) || dataPtr == nil {
+		return nil
+	}
+	defer func() { _, _, _ = procSafeArrayUnaccessData.Call(psa) }()
+
+	src := unsafe.Slice(dataPtr, count)
+	out := make([]int32, count)
+	copy(out, src)
+	return out
 }
 
 func createUIAutomation() (*comIface, error) {
@@ -174,7 +216,7 @@ func (b *windowsBackend) Elements(ctx context.Context, windowID string) ([]rawEl
 	code := uint32(hr)
 	switch code {
 	case hrSOK, hrSFalse:
-		defer procCoUninitialize.Call()
+		defer func() { _, _, _ = procCoUninitialize.Call() }()
 	case hrRPCChangedMode:
 		// Thread already has a COM apartment; proceed without calling CoUninitialize.
 	default:
@@ -226,6 +268,7 @@ func (b *windowsBackend) Elements(ctx context.Context, windowID string) ([]rawEl
 	defer cacheReq.release()
 
 	cacheProps := []int32{
+		uiaPropRuntimeID,
 		uiaPropBoundingRectangle,
 		uiaPropControlType,
 		uiaPropName,
@@ -271,7 +314,7 @@ func (b *windowsBackend) Elements(ctx context.Context, windowID string) ([]rawEl
 	}
 
 	elements := make([]rawElement, 0, length)
-	for i := int32(0); i < length; i++ {
+	for i := range length {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -292,65 +335,37 @@ func (b *windowsBackend) Elements(ctx context.Context, windowID string) ([]rawEl
 	return elements, nil
 }
 
-type uiaElementIdentity struct {
-	windowID     string
-	nativeHWND   uintptr
-	role         string
-	name         string
-	automationID string
-	bounds       cua.Rect
-}
-
 func (b *windowsBackend) readUIACachedElement(el *comIface, windowID string) (rawElement, bool) {
-	raw, ident, ok := decodeUIACachedElement(el, windowID)
+	raw, nativeHWND, ident, ok := decodeUIACachedElement(el)
 	if !ok {
 		return rawElement{}, false
 	}
 	raw.Verify = func(vctx context.Context) (cua.Rect, bool) {
-		return b.verifyUIAElement(vctx, ident)
+		return b.verifyUIAElement(vctx, windowID, nativeHWND, ident)
 	}
 	return raw, true
 }
 
-func (b *windowsBackend) verifyUIAElement(ctx context.Context, ident uiaElementIdentity) (cua.Rect, bool) {
-	if ident.nativeHWND != 0 {
-		valid, _, _ := procIsWindow.Call(ident.nativeHWND)
+func (b *windowsBackend) verifyUIAElement(ctx context.Context, windowID string, nativeHWND uintptr, ident uiaElementIdentity) (cua.Rect, bool) {
+	if nativeHWND != 0 {
+		valid, _, _ := procIsWindow.Call(nativeHWND)
 		if valid == 0 {
 			return cua.Rect{}, false
 		}
-		vis, _, _ := procIsWindowVisible.Call(ident.nativeHWND)
+		vis, _, _ := procIsWindowVisible.Call(nativeHWND)
 		if vis == 0 {
 			return cua.Rect{}, false
 		}
 	}
-	scopeWin := ident.windowID
-	if scopeWin == "" && ident.nativeHWND != 0 {
-		scopeWin = fmt.Sprintf("0x%x", ident.nativeHWND)
+	scopeWin := windowID
+	if scopeWin == "" && nativeHWND != 0 {
+		scopeWin = fmt.Sprintf("0x%x", nativeHWND)
 	}
 	live, err := b.queryUIAIdentities(ctx, scopeWin)
 	if err != nil {
 		return cua.Rect{}, false
 	}
-	bestIdx := -1
-	bestDist := int(^uint(0) >> 1)
-	cx0 := ident.bounds.X + ident.bounds.W/2
-	cy0 := ident.bounds.Y + ident.bounds.H/2
-	for i, cand := range live {
-		if cand.role != ident.role || cand.name != ident.name || cand.automationID != ident.automationID {
-			continue
-		}
-		dx := (cand.bounds.X + cand.bounds.W/2) - cx0
-		dy := (cand.bounds.Y + cand.bounds.H/2) - cy0
-		dist := dx*dx + dy*dy
-		if dist < bestDist {
-			bestDist = dist
-			bestIdx = i
-		}
-	}
-	if bestIdx < 0 {
-		return cua.Rect{}, false
-	}
-	return live[bestIdx].bounds, true
+	return matchUIAIdentity(ident, live)
 }
 
 func (b *windowsBackend) queryUIAIdentities(ctx context.Context, windowID string) ([]uiaElementIdentity, error) {
@@ -365,7 +380,7 @@ func (b *windowsBackend) queryUIAIdentities(ctx context.Context, windowID string
 	code := uint32(hr)
 	switch code {
 	case hrSOK, hrSFalse:
-		defer procCoUninitialize.Call()
+		defer func() { _, _, _ = procCoUninitialize.Call() }()
 	case hrRPCChangedMode:
 	default:
 		if int32(code) < 0 {
@@ -416,6 +431,7 @@ func (b *windowsBackend) queryUIAIdentities(ctx context.Context, windowID string
 	defer cacheReq.release()
 
 	for _, propID := range []int32{
+		uiaPropRuntimeID,
 		uiaPropBoundingRectangle,
 		uiaPropControlType,
 		uiaPropName,
@@ -451,53 +467,53 @@ func (b *windowsBackend) queryUIAIdentities(ctx context.Context, windowID string
 	}
 
 	out := make([]uiaElementIdentity, 0, length)
-	for i := int32(0); i < length; i++ {
+	for i := range length {
 		var el *comIface
 		hr, _, _ = syscall.SyscallN(foundArray.vtbl[4], uintptr(unsafe.Pointer(foundArray)), uintptr(i), uintptr(unsafe.Pointer(&el)))
 		if !hresultSucceeded(hr) || el == nil {
 			continue
 		}
-		if _, ident, ok := decodeUIACachedElement(el, windowID); ok {
+		ident, _, ok := decodeUIACachedCore(el)
+		el.release()
+		if ok {
 			out = append(out, ident)
 		}
 	}
 	return out, nil
 }
 
-func decodeUIACachedElement(el *comIface, windowID string) (rawElement, uiaElementIdentity, bool) {
-	defer el.release()
-
+func decodeUIACachedCore(el *comIface) (uiaElementIdentity, uintptr, bool) {
 	var ctrlType int32
 	hr, _, _ := syscall.SyscallN(el.vtbl[53], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&ctrlType)))
 	if !hresultSucceeded(hr) {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 	role, keep := uiaControlTypeRole(ctrlType)
 	if !keep {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 
 	var isOffscreen int32
 	hr, _, _ = syscall.SyscallN(el.vtbl[70], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&isOffscreen)))
 	if !hresultSucceeded(hr) || isOffscreen != 0 {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 
 	var isEnabled int32
 	hr, _, _ = syscall.SyscallN(el.vtbl[60], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&isEnabled)))
 	if !hresultSucceeded(hr) || isEnabled == 0 {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 
 	var rc winRect
 	hr, _, _ = syscall.SyscallN(el.vtbl[75], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&rc)))
 	if !hresultSucceeded(hr) {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 	w := int(rc.right - rc.left)
 	h := int(rc.bottom - rc.top)
 	if w <= 0 || h <= 0 {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 
 	var bstrName *uint16
@@ -507,7 +523,7 @@ func decodeUIACachedElement(el *comIface, windowID string) (rawElement, uiaEleme
 		name = readAndFreeBSTR(bstrName)
 	}
 	if ctrlType == uiaControlText && strings.TrimSpace(name) == "" {
-		return rawElement{}, uiaElementIdentity{}, false
+		return uiaElementIdentity{}, 0, false
 	}
 
 	var bstrAutoID *uint16
@@ -520,9 +536,54 @@ func decodeUIACachedElement(el *comIface, windowID string) (rawElement, uiaEleme
 	var nativeHWND uintptr
 	_, _, _ = syscall.SyscallN(el.vtbl[68], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&nativeHWND)))
 
+	var ridVar winVariant
+	hr, _, _ = syscall.SyscallN(
+		el.vtbl[12],
+		uintptr(unsafe.Pointer(el)),
+		uintptr(uiaPropRuntimeID),
+		uintptr(unsafe.Pointer(&ridVar)),
+	)
+	var runtimeID []int32
+	if hresultSucceeded(hr) {
+		if ridVar.vt == vtArray|vtI4 && ridVar.val[0] != 0 {
+			runtimeID = readSafeArrayInt32(ridVar.val[0])
+		}
+		clearVariant(&ridVar)
+	}
+	if len(runtimeID) == 0 {
+		var psa uintptr
+		hr, _, _ = syscall.SyscallN(el.vtbl[4], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&psa)))
+		if hresultSucceeded(hr) && psa != 0 {
+			runtimeID = readSafeArrayInt32(psa)
+			_, _, _ = procSafeArrayDestroy.Call(psa)
+		}
+	}
+
+	return uiaElementIdentity{
+		runtimeID:    runtimeID,
+		role:         role,
+		name:         name,
+		automationID: autoID,
+		bounds: cua.Rect{
+			X: int(rc.left),
+			Y: int(rc.top),
+			W: w,
+			H: h,
+		},
+	}, nativeHWND, true
+}
+
+func decodeUIACachedElement(el *comIface) (rawElement, uintptr, uiaElementIdentity, bool) {
+	defer el.release()
+
+	ident, nativeHWND, ok := decodeUIACachedCore(el)
+	if !ok {
+		return rawElement{}, 0, uiaElementIdentity{}, false
+	}
+
 	var states []string
 	var hasFocus int32
-	hr, _, _ = syscall.SyscallN(el.vtbl[58], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&hasFocus)))
+	hr, _, _ := syscall.SyscallN(el.vtbl[58], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&hasFocus)))
 	if hresultSucceeded(hr) && hasFocus != 0 {
 		states = append(states, "focused")
 	}
@@ -559,25 +620,11 @@ func decodeUIACachedElement(el *comIface, windowID string) (rawElement, uiaEleme
 		clearVariant(&togVar)
 	}
 
-	bounds := cua.Rect{
-		X: int(rc.left),
-		Y: int(rc.top),
-		W: w,
-		H: h,
-	}
-	ident := uiaElementIdentity{
-		windowID:     windowID,
-		nativeHWND:   nativeHWND,
-		role:         role,
-		name:         name,
-		automationID: autoID,
-		bounds:       bounds,
-	}
 	return rawElement{
-		Role:   role,
-		Name:   name,
+		Role:   ident.role,
+		Name:   ident.name,
 		Value:  value,
 		States: states,
-		Bounds: bounds,
-	}, ident, true
+		Bounds: ident.bounds,
+	}, nativeHWND, ident, true
 }

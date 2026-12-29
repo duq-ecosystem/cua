@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/godbus/dbus/v5"
@@ -154,7 +155,7 @@ func (b *linuxWaylandBackend) CaptureImage(ctx context.Context, crop *cua.Rect, 
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	decoded, _, err := image.Decode(f)
 	if err != nil {
@@ -222,7 +223,7 @@ func (b *linuxWaylandBackend) ClickMouse(ctx context.Context, x, y int, button m
 		return err
 	}
 
-	for i := 0; i < count; i++ {
+	for range count {
 		if err := obj.CallWithContext(
 			ctx,
 			portalIfaceRemote+".NotifyPointerButton",
@@ -301,13 +302,13 @@ func (b *linuxWaylandBackend) DragMouse(ctx context.Context, fromX, fromY, toX, 
 	).Err
 }
 
-func (b *linuxWaylandBackend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY int) error {
+func (b *linuxWaylandBackend) ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error {
 	sess, streamID, err := b.ensureSession(ctx)
 	if err != nil {
 		return err
 	}
 	obj := b.conn.Object(portalDest, portalPath)
-	if x != 0 || y != 0 {
+	if move {
 		if err := obj.CallWithContext(
 			ctx,
 			portalIfaceRemote+".NotifyPointerMotionAbsolute",
@@ -398,6 +399,10 @@ func (b *linuxWaylandBackend) PressKey(ctx context.Context, key string) error {
 		}
 	}
 	return nil
+}
+
+func (b *linuxWaylandBackend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
+	return probeSettle(ctx, timeout, 0, nil)
 }
 
 func (b *linuxWaylandBackend) CursorPos() (int, int, bool) {

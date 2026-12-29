@@ -202,9 +202,10 @@ type platformBackend interface {
 	MoveMouse(ctx context.Context, x, y int) error
 	ClickMouse(ctx context.Context, x, y int, button mouseButton, count int) error
 	DragMouse(ctx context.Context, fromX, fromY, toX, toY int) error
-	ScrollMouse(ctx context.Context, x, y, deltaX, deltaY int) error
+	ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error
 	TypeText(ctx context.Context, text string) error
 	PressKey(ctx context.Context, key string) error
+	WaitSettle(ctx context.Context, windowID string, timeout time.Duration) error
 	CursorPos() (x, y int, ok bool)
 	Close() error
 }
@@ -421,7 +422,7 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 			effectiveHooks.OnStep(i, step, boundsPtr)
 		}
 
-		if err := d.execStep(ctx, step, tx, ty, hasTarget, drift); err != nil {
+		if err := d.execStep(ctx, targetWindowID, step, tx, ty, hasTarget, drift); err != nil {
 			fresh, _ := d.Snapshot(ctx, freshOpts)
 			return cua.ActResult{Completed: i, Snapshot: fresh}, err
 		}
@@ -437,7 +438,7 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 	}, nil
 }
 
-func (d *driver) execStep(ctx context.Context, step cua.Action, tx, ty int, hasTarget bool, drift *CursorDriftGuard) error {
+func (d *driver) execStep(ctx context.Context, targetWindowID string, step cua.Action, tx, ty int, hasTarget bool, drift *CursorDriftGuard) error {
 	switch step.Kind {
 	case cua.ActClick:
 		if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
@@ -470,7 +471,13 @@ func (d *driver) execStep(ctx context.Context, step cua.Action, tx, ty int, hasT
 		drift.Record(step.ToX, step.ToY)
 		return nil
 	case cua.ActScroll:
-		return d.backend.ScrollMouse(ctx, tx, ty, step.DeltaX, step.DeltaY)
+		if err := d.backend.ScrollMouse(ctx, tx, ty, hasTarget, step.DeltaX, step.DeltaY); err != nil {
+			return err
+		}
+		if hasTarget {
+			drift.Record(tx, ty)
+		}
+		return nil
 	case cua.ActFill:
 		if hasTarget {
 			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
@@ -528,14 +535,7 @@ func (d *driver) execStep(ctx context.Context, step cua.Action, tx, ty int, hasT
 		if wait > maxSettleWait {
 			wait = maxSettleWait
 		}
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		}
+		return d.backend.WaitSettle(ctx, targetWindowID, wait)
 	case cua.ActNavigate, cua.ActEvalJS:
 		return fmt.Errorf("cua/desktop: unsupported action kind %q", step.Kind)
 	default:
@@ -617,4 +617,65 @@ func rectsIntersect(a, b cua.Rect) bool {
 		return a.X >= b.X && a.X < b.X+b.W && a.Y >= b.Y && a.Y < b.Y+b.H
 	}
 	return a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+func clampRect(r, bounds cua.Rect) cua.Rect {
+	x0 := max(r.X, bounds.X)
+	y0 := max(r.Y, bounds.Y)
+	x1 := min(r.X+r.W, bounds.X+bounds.W)
+	y1 := min(r.Y+r.H, bounds.Y+bounds.H)
+	if x1 <= x0 || y1 <= y0 {
+		return cua.Rect{}
+	}
+	return cua.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+func probeSettle(ctx context.Context, timeout, interval time.Duration, probe func(context.Context) (uint64, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	if probe == nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	stepInterval := interval
+	if stepInterval <= 0 || stepInterval > timeout/4 {
+		stepInterval = max(time.Millisecond, timeout/4)
+		if interval <= 0 && stepInterval > 80*time.Millisecond {
+			stepInterval = 80 * time.Millisecond
+		}
+	}
+
+	prev, prevErr := probe(ctx)
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTimer(stepInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return nil
+		case <-ticker.C:
+			cur, curErr := probe(ctx)
+			if prevErr == nil && curErr == nil && cur == prev {
+				return nil
+			}
+			prev, prevErr = cur, curErr
+			ticker.Reset(stepInterval)
+		}
+	}
 }

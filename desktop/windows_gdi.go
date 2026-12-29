@@ -65,13 +65,19 @@ func (b *windowsBackend) CaptureImage(ctx context.Context, crop *cua.Rect, windo
 		return nil, 0, 0, ErrNoDisplay
 	}
 
+	vRect := cua.Rect{X: vx, Y: vy, W: vw, H: vh}
+
 	var rx, ry, rw, rh int
 	switch {
 	case crop != nil:
 		if crop.W <= 0 || crop.H <= 0 {
 			return nil, 0, 0, fmt.Errorf("cua/desktop: invalid crop bounds %dx%d", crop.W, crop.H)
 		}
-		rx, ry, rw, rh = crop.X, crop.Y, crop.W, crop.H
+		clamped := clampRect(*crop, vRect)
+		if clamped.W <= 0 || clamped.H <= 0 {
+			return nil, 0, 0, fmt.Errorf("cua/desktop: crop rectangle outside virtual screen bounds")
+		}
+		rx, ry, rw, rh = clamped.X, clamped.Y, clamped.W, clamped.H
 	case windowID != "":
 		hwnd, err := parseWin32HWND(windowID)
 		if err != nil {
@@ -86,13 +92,20 @@ func (b *windowsBackend) CaptureImage(ctx context.Context, crop *cua.Rect, windo
 		if okRect == 0 {
 			return nil, 0, 0, fmt.Errorf("cua/desktop: GetWindowRect(%q) failed: %w", windowID, callErr)
 		}
-		rx = int(rc.left)
-		ry = int(rc.top)
-		rw = int(rc.right - rc.left)
-		rh = int(rc.bottom - rc.top)
-		if rw <= 0 || rh <= 0 {
-			return nil, 0, 0, fmt.Errorf("cua/desktop: window %q has empty bounds %dx%d", windowID, rw, rh)
+		winBounds := cua.Rect{
+			X: int(rc.left),
+			Y: int(rc.top),
+			W: int(rc.right - rc.left),
+			H: int(rc.bottom - rc.top),
 		}
+		if winBounds.W <= 0 || winBounds.H <= 0 {
+			return nil, 0, 0, fmt.Errorf("cua/desktop: window %q has empty bounds %dx%d", windowID, winBounds.W, winBounds.H)
+		}
+		clamped := clampRect(winBounds, vRect)
+		if clamped.W <= 0 || clamped.H <= 0 {
+			return nil, 0, 0, fmt.Errorf("cua/desktop: window %q is outside virtual screen bounds", windowID)
+		}
+		rx, ry, rw, rh = clamped.X, clamped.Y, clamped.W, clamped.H
 	default:
 		rx, ry, rw, rh = vx, vy, vw, vh
 	}
@@ -101,19 +114,19 @@ func (b *windowsBackend) CaptureImage(ctx context.Context, crop *cua.Rect, windo
 	if hdcScreen == 0 {
 		return nil, 0, 0, fmt.Errorf("cua/desktop: GetDC(0) failed: %w", callErr)
 	}
-	defer procReleaseDC.Call(0, hdcScreen)
+	defer func() { _, _, _ = procReleaseDC.Call(0, hdcScreen) }()
 
 	hdcMem, _, callErr := procCreateCompatibleDC.Call(hdcScreen)
 	if hdcMem == 0 {
 		return nil, 0, 0, fmt.Errorf("cua/desktop: CreateCompatibleDC failed: %w", callErr)
 	}
-	defer procDeleteDC.Call(hdcMem)
+	defer func() { _, _, _ = procDeleteDC.Call(hdcMem) }()
 
 	hbm, _, callErr := procCreateCompatibleBitmap.Call(hdcScreen, uintptr(rw), uintptr(rh))
 	if hbm == 0 {
 		return nil, 0, 0, fmt.Errorf("cua/desktop: CreateCompatibleBitmap failed: %w", callErr)
 	}
-	defer procDeleteObject.Call(hbm)
+	defer func() { _, _, _ = procDeleteObject.Call(hbm) }()
 
 	oldObj, _, callErr := procSelectObject.Call(hdcMem, hbm)
 	if oldObj == 0 {

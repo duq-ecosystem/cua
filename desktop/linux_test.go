@@ -3,6 +3,7 @@
 package desktop
 
 import (
+	"context"
 	"errors"
 	"image"
 	"image/color"
@@ -10,9 +11,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/godbus/dbus/v5"
+	"github.com/jezek/xgb/xproto"
 )
 
 func TestOpenReturnsErrNoDisplayWhenUnsetOrWhitespace(t *testing.T) {
@@ -272,10 +275,10 @@ func TestKeysymAndChordParsing(t *testing.T) {
 	if got := runeToKeysym('é'); got != uint32('é') {
 		t.Fatalf("runeToKeysym('é') = %#x, want %#x", got, uint32('é'))
 	}
-	if got, want := runeToKeysym('€'), uint32(0x01000000|uint32('€')); got != want {
+	if got, want := runeToKeysym('€'), 0x01000000|uint32('€'); got != want {
 		t.Fatalf("runeToKeysym('€') = %#x, want %#x", got, want)
 	}
-	if got, want := runeToKeysym('🚀'), uint32(0x01000000|uint32('🚀')); got != want {
+	if got, want := runeToKeysym('🚀'), 0x01000000|uint32('🚀'); got != want {
 		t.Fatalf("runeToKeysym('🚀') = %#x, want %#x", got, want)
 	}
 	if got, want := textToKeysyms("a\r\nb\tc"), []uint32{'a', keysymReturn, 'b', keysymTab, 'c'}; !reflect.DeepEqual(got, want) {
@@ -350,5 +353,292 @@ func assertPixelRGBA(t *testing.T, img *image.RGBA, x, y int, want color.RGBA) {
 	got := img.RGBAAt(x, y)
 	if got != want {
 		t.Fatalf("pixel (%d,%d) = %+v, want %+v", x, y, got, want)
+	}
+}
+
+func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rotates_8_slot_pool_reuses_mapped_syncs_before_reuse_and_restores", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			minKC = xproto.Keycode(8)
+			maxKC = xproto.Keycode(21)
+			perKC = 4
+		)
+		// Keycodes 8..10 have ASCII keys; 11..21 (11 keycodes) are unused so pool caps at 8 (11..18).
+		keysyms := make([]xproto.Keysym, (int(maxKC)-int(minKC)+1)*perKC)
+		keysyms[0*perKC+0] = 'a'
+		keysyms[0*perKC+1] = 'A'
+		keysyms[1*perKC+0] = 'b'
+		keysyms[1*perKC+1] = 'B'
+		keysyms[2*perKC+0] = 'c'
+		keysyms[2*perKC+1] = 'C'
+
+		km, pool := buildX11Keymap(minKC, maxKC, perKC, keysyms)
+		if len(pool.pool) != maxX11ScratchPoolSize {
+			t.Fatalf("expected pool size %d, got %d (%v)", maxX11ScratchPoolSize, len(pool.pool), pool.pool)
+		}
+		// Mutate input slice after build to verify origRows were cloned.
+		keysyms[3*perKC] = 0xdeadbeef
+
+		if _, ok := km['a']; !ok {
+			t.Fatal("expected 'a' in static keymap")
+		}
+
+		type mapOp struct {
+			kind  string
+			kc    xproto.Keycode
+			perKC int
+			row   []xproto.Keysym
+		}
+		var ops []mapOp
+		changeFn := func(kc xproto.Keycode, width int, row []xproto.Keysym) {
+			ops = append(ops, mapOp{
+				kind:  "remap",
+				kc:    kc,
+				perKC: width,
+				row:   append([]xproto.Keysym(nil), row...),
+			})
+		}
+		syncFn := func() {
+			ops = append(ops, mapOp{kind: "sync"})
+		}
+
+		// "Привет мир 🚀" has 12 runes and 9 unique unmapped runes:
+		// П, р, и, в, е, т, ' ', м, 🚀 (with repeats for и, р, ' ').
+		syms := textToKeysyms("Привет мир 🚀")
+		gotKCs := make([]xproto.Keycode, len(syms))
+		for i, rawSym := range syms {
+			binding, err := pool.resolve(xproto.Keysym(rawSym), changeFn, syncFn)
+			if err != nil {
+				t.Fatalf("resolve(%#x) unexpected error: %v", rawSym, err)
+			}
+			if binding.shift {
+				t.Fatalf("expected shift=false for dynamic binding, got %+v", binding)
+			}
+			gotKCs[i] = binding.keycode
+		}
+
+		// First 8 unique runes map to pool[0..7] = 11..18; repeated и(2)->idx8, р(1)->idx9, ' '(6)->idx10
+		// must reuse their existing keycodes; 9th unique rune 🚀(idx11) wraps to pool[0] = 11.
+		wantKCs := []xproto.Keycode{11, 12, 13, 14, 15, 16, 17, 18, 13, 12, 17, 11}
+		if !reflect.DeepEqual(gotKCs, wantKCs) {
+			t.Fatalf("resolved keycodes = %v, want %v", gotKCs, wantKCs)
+		}
+
+		// Expected ops:
+		// 8 initial remaps (each remap + sync = 16 ops),
+		// 0 ops for the 3 repeated runes (и, р, ' '),
+		// 1 pre-reuse sync + 1 remap + 1 post-remap sync for 🚀 (3 ops) => 19 ops total.
+		if len(ops) != 19 {
+			t.Fatalf("expected 19 map/sync ops, got %d: %+v", len(ops), ops)
+		}
+		if ops[16].kind != "sync" || ops[17].kind != "remap" || ops[17].kc != 11 || ops[18].kind != "sync" {
+			t.Fatalf("expected pre-reuse sync before overwriting slot 11, got ops[16:19]=%+v", ops[16:])
+		}
+		wantRocketSym := xproto.Keysym(runeToKeysym('🚀'))
+		wantRocketRow := []xproto.Keysym{wantRocketSym, wantRocketSym, 0, 0}
+		if ops[17].perKC != perKC || !reflect.DeepEqual(ops[17].row, wantRocketRow) {
+			t.Fatalf("unexpected remap row for 🚀: perKC=%d row=%#x, want perKC=%d row=%#x", ops[17].perKC, ops[17].row, perKC, wantRocketRow)
+		}
+
+		// Close-time restoration restores all 8 modified keycodes with exact perKC zero rows and 1 trailing sync.
+		ops = nil
+		pool.restore(changeFn, syncFn)
+		if len(ops) != 9 {
+			t.Fatalf("expected 8 restores + 1 sync (9 ops), got %d: %+v", len(ops), ops)
+		}
+		wantZeroRow := make([]xproto.Keysym, perKC)
+		for i := range maxX11ScratchPoolSize {
+			wantKC := xproto.Keycode(11 + i)
+			if ops[i].kind != "remap" || ops[i].kc != wantKC || ops[i].perKC != perKC || !reflect.DeepEqual(ops[i].row, wantZeroRow) {
+				t.Fatalf("restore op[%d] = %+v, want remap kc=%d perKC=%d row=%v", i, ops[i], wantKC, perKC, wantZeroRow)
+			}
+		}
+		if ops[8].kind != "sync" {
+			t.Fatalf("expected single trailing sync after restore, got %+v", ops[8])
+		}
+		if len(pool.modified) != 0 {
+			t.Fatalf("expected modified map cleared after restore, got %+v", pool.modified)
+		}
+
+		// Second restore must be a complete no-op.
+		ops = nil
+		pool.restore(changeFn, syncFn)
+		if len(ops) != 0 {
+			t.Fatalf("expected second restore to be no-op, got %+v", ops)
+		}
+	})
+
+	t.Run("falls_back_to_maxKC_and_restores_nonempty_original_row", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			minKC = xproto.Keycode(8)
+			maxKC = xproto.Keycode(10)
+			perKC = 4
+		)
+		keysyms := []xproto.Keysym{
+			'a', 'A', 0, 0,
+			'b', 'B', 0, 0,
+			0x1111, 0x2222, 0x3333, 0x4444,
+		}
+		_, pool := buildX11Keymap(minKC, maxKC, perKC, keysyms)
+		if !reflect.DeepEqual(pool.pool, []xproto.Keycode{maxKC}) {
+			t.Fatalf("expected fallback pool [%d], got %v", maxKC, pool.pool)
+		}
+
+		var restoredRow []xproto.Keysym
+		var restoredKC xproto.Keycode
+		syncCount := 0
+		changeFn := func(kc xproto.Keycode, _ int, row []xproto.Keysym) {
+			restoredKC = kc
+			restoredRow = append([]xproto.Keysym(nil), row...)
+		}
+		syncFn := func() { syncCount++ }
+
+		binding, err := pool.resolve(xproto.Keysym(runeToKeysym('🚀')), changeFn, syncFn)
+		if err != nil || binding.keycode != maxKC {
+			t.Fatalf("resolve on fallback pool = (%+v, %v), want keycode %d", binding, err, maxKC)
+		}
+
+		syncCount = 0
+		pool.restore(changeFn, syncFn)
+		wantOrig := []xproto.Keysym{0x1111, 0x2222, 0x3333, 0x4444}
+		if restoredKC != maxKC || !reflect.DeepEqual(restoredRow, wantOrig) || syncCount != 1 {
+			t.Fatalf("fallback restore = (kc=%d, row=%#x, syncs=%d), want (kc=%d, row=%#x, syncs=1)",
+				restoredKC, restoredRow, syncCount, maxKC, wantOrig)
+		}
+	})
+}
+
+func TestMatchATSPIWindowDisambiguatesOverlappingWindows(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prefers_matching_title_and_app_over_occluded_background_window", func(t *testing.T) {
+		t.Parallel()
+
+		target := Window{
+			ID:     "0x2a00003",
+			Title:  "Inbox - Mozilla Firefox",
+			App:    "firefox",
+			Bounds: cua.Rect{X: 100, Y: 80, W: 1200, H: 800},
+		}
+		candidates := []Window{
+			{
+				ID:     "atspi::1.10:/org/a11y/atspi/accessible/1",
+				Title:  "Terminal - bash",
+				App:    "gnome-terminal-server",
+				Bounds: cua.Rect{X: 100, Y: 80, W: 1200, H: 800}, // exact same coordinates, occluded behind target
+			},
+			{
+				ID:     "atspi::1.22:/org/a11y/atspi/accessible/9",
+				Title:  "Inbox - Mozilla Firefox",
+				App:    "Firefox",
+				Bounds: cua.Rect{X: 108, Y: 88, W: 1184, H: 784}, // CSD frame inset
+			},
+		}
+
+		got, ok := matchATSPIWindow(target, candidates)
+		if !ok || got != "atspi::1.22:/org/a11y/atspi/accessible/9" {
+			t.Fatalf("matchATSPIWindow = (%q, %v), want firefox AT-SPI2 window", got, ok)
+		}
+	})
+
+	t.Run("falls_back_to_tight_geometry_when_title_and_app_empty", func(t *testing.T) {
+		t.Parallel()
+
+		target := Window{
+			ID:     "0x100",
+			Bounds: cua.Rect{X: 50, Y: 60, W: 600, H: 400},
+		}
+		candidates := []Window{
+			{
+				ID:     "atspi::1.30:/org/a11y/atspi/accessible/2",
+				Bounds: cua.Rect{X: 54, Y: 84, W: 592, H: 372}, // edgeDiff = 4+24+8+28 = 64 <= 128
+			},
+			{
+				ID:     "atspi::1.31:/org/a11y/atspi/accessible/3",
+				Bounds: cua.Rect{X: 50, Y: 60, W: 900, H: 700}, // edgeDiff = 600 > 128
+			},
+		}
+
+		got, ok := matchATSPIWindow(target, candidates)
+		if !ok || got != "atspi::1.30:/org/a11y/atspi/accessible/2" {
+			t.Fatalf("matchATSPIWindow tight geometry = (%q, %v)", got, ok)
+		}
+	})
+
+	t.Run("rejects_non_intersecting_or_unrelated_loose_candidates", func(t *testing.T) {
+		t.Parallel()
+
+		target := Window{
+			ID:     "0x200",
+			Title:  "Editor",
+			App:    "gedit",
+			Bounds: cua.Rect{X: 10, Y: 10, W: 400, H: 300},
+		}
+		candidates := []Window{
+			{
+				ID:     "",
+				Title:  "Editor",
+				App:    "gedit",
+				Bounds: cua.Rect{X: 10, Y: 10, W: 400, H: 300},
+			},
+			{
+				ID:     "atspi::1.40:/org/a11y/atspi/accessible/4",
+				Title:  "Editor",
+				App:    "gedit",
+				Bounds: cua.Rect{X: 600, Y: 600, W: 400, H: 300}, // disjoint
+			},
+			{
+				ID:     "atspi::1.41:/org/a11y/atspi/accessible/5",
+				Title:  "",
+				App:    "",
+				Bounds: cua.Rect{X: 10, Y: 10, W: 800, H: 600}, // edgeDiff = 700 > 128, no meta match
+			},
+		}
+
+		if got, ok := matchATSPIWindow(target, candidates); ok || got != "" {
+			t.Fatalf("expected no match, got (%q, %v)", got, ok)
+		}
+	})
+}
+
+func TestLinuxWaitSettleFallbackUsesWindowDigest(t *testing.T) {
+	t.Parallel()
+
+	display := &fakePlatformBackend{
+		windows: []Window{
+			{ID: "0x1", Title: "Alpha", Focused: true, Bounds: cua.Rect{X: 0, Y: 0, W: 800, H: 600}},
+		},
+	}
+	b := &linuxBackend{
+		display: display,
+		atspi: newATSPIClient(func(k string) (string, bool) {
+			if k == "AT_SPI_BUS_ADDRESS" {
+				return "unix:path=/nonexistent/atspi-test-bus.sock", true
+			}
+			return "", false
+		}),
+	}
+
+	d1, err := b.windowDigest(context.Background())
+	if err != nil {
+		t.Fatalf("windowDigest failed: %v", err)
+	}
+	display.windows[0].Title = "Beta"
+	d2, err := b.windowDigest(context.Background())
+	if err != nil {
+		t.Fatalf("windowDigest after change failed: %v", err)
+	}
+	if d1 == d2 {
+		t.Fatal("expected windowDigest to change when window title changes")
+	}
+
+	if err := b.WaitSettle(context.Background(), "0x1", 40*time.Millisecond); err != nil {
+		t.Fatalf("WaitSettle fallback failed: %v", err)
 	}
 }

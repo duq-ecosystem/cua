@@ -4,11 +4,14 @@ package desktop
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"image"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/duq-ecosystem/cua"
@@ -108,12 +111,17 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 	}
 
 	var targetBounds *cua.Rect
-	if windowID != "" {
+	if windowID != "" && !strings.HasPrefix(windowID, "atspi:") {
 		if wins, err := b.display.Windows(ctx); err == nil {
 			for _, w := range wins {
 				if w.ID == windowID && w.Bounds.W > 0 && w.Bounds.H > 0 {
 					bounds := w.Bounds
 					targetBounds = &bounds
+					if atspiWins, aerr := b.atspi.topLevelWindows(ctx); aerr == nil {
+						if matchedID, ok := matchATSPIWindow(w, atspiWins); ok {
+							windowID = matchedID
+						}
+					}
 					break
 				}
 			}
@@ -148,8 +156,8 @@ func (b *linuxBackend) DragMouse(ctx context.Context, fromX, fromY, toX, toY int
 	return b.display.DragMouse(ctx, fromX, fromY, toX, toY)
 }
 
-func (b *linuxBackend) ScrollMouse(ctx context.Context, x, y, deltaX, deltaY int) error {
-	return b.display.ScrollMouse(ctx, x, y, deltaX, deltaY)
+func (b *linuxBackend) ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error {
+	return b.display.ScrollMouse(ctx, x, y, move, deltaX, deltaY)
 }
 
 func (b *linuxBackend) TypeText(ctx context.Context, text string) error {
@@ -158,6 +166,120 @@ func (b *linuxBackend) TypeText(ctx context.Context, text string) error {
 
 func (b *linuxBackend) PressKey(ctx context.Context, key string) error {
 	return b.display.PressKey(ctx, key)
+}
+
+func (b *linuxBackend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	if b.atspi != nil {
+		if err := b.atspi.waitSettle(ctx, timeout); err == nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	return probeSettle(ctx, timeout, min(80*time.Millisecond, max(time.Millisecond, timeout/4)), b.windowDigest)
+}
+
+func (b *linuxBackend) windowDigest(ctx context.Context) (uint64, error) {
+	if b.display == nil {
+		return 0, errors.New("cua/desktop: no display backend")
+	}
+	wins, err := b.display.Windows(ctx)
+	if err != nil {
+		return 0, err
+	}
+	h := fnv.New64a()
+	var buf [8]byte
+	for _, w := range wins {
+		_, _ = h.Write([]byte(w.ID))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(w.Title))
+		_, _ = h.Write([]byte{0})
+		if w.Focused {
+			buf[0] = 1
+		} else {
+			buf[0] = 0
+		}
+		_, _ = h.Write(buf[:1])
+		binary.LittleEndian.PutUint64(buf[:], uint64(w.Bounds.X))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(w.Bounds.Y))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(w.Bounds.W))
+		_, _ = h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(w.Bounds.H))
+		_, _ = h.Write(buf[:])
+	}
+	return h.Sum64(), nil
+}
+
+func matchATSPIWindow(target Window, candidates []Window) (string, bool) {
+	targetTitle := strings.TrimSpace(target.Title)
+	targetTitleLower := strings.ToLower(targetTitle)
+	targetApp := strings.TrimSpace(target.App)
+
+	bestID := ""
+	bestScore := 0
+	found := false
+
+	for _, cand := range candidates {
+		if cand.ID == "" || !rectsIntersect(target.Bounds, cand.Bounds) {
+			continue
+		}
+
+		candTitle := strings.TrimSpace(cand.Title)
+		candApp := strings.TrimSpace(cand.App)
+
+		score := 0
+		matchedMeta := false
+		if targetTitle != "" && candTitle != "" {
+			switch {
+			case candTitle == targetTitle:
+				score += 1000
+				matchedMeta = true
+			case strings.EqualFold(candTitle, targetTitle):
+				score += 800
+				matchedMeta = true
+			default:
+				candTitleLower := strings.ToLower(candTitle)
+				if strings.Contains(candTitleLower, targetTitleLower) || strings.Contains(targetTitleLower, candTitleLower) {
+					score += 400
+					matchedMeta = true
+				}
+			}
+		}
+		if targetApp != "" && candApp != "" && strings.EqualFold(candApp, targetApp) {
+			score += 300
+			matchedMeta = true
+		}
+
+		edgeDiff := absInt(target.Bounds.X-cand.Bounds.X) +
+			absInt(target.Bounds.Y-cand.Bounds.Y) +
+			absInt(target.Bounds.W-cand.Bounds.W) +
+			absInt(target.Bounds.H-cand.Bounds.H)
+		if !matchedMeta && edgeDiff > 128 {
+			continue
+		}
+
+		score -= edgeDiff
+		if !found || score > bestScore {
+			bestScore = score
+			bestID = cand.ID
+			found = true
+		}
+	}
+
+	return bestID, found
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (b *linuxBackend) CursorPos() (int, int, bool) {
@@ -360,15 +482,4 @@ func signedScrollSteps(delta int) int {
 		mag = 32
 	}
 	return sign * mag
-}
-
-func clampRect(r, bounds cua.Rect) cua.Rect {
-	x0 := max(r.X, bounds.X)
-	y0 := max(r.Y, bounds.Y)
-	x1 := min(r.X+r.W, bounds.X+bounds.W)
-	y1 := min(r.Y+r.H, bounds.Y+bounds.H)
-	if x1 <= x0 || y1 <= y0 {
-		return cua.Rect{}
-	}
-	return cua.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }

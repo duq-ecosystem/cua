@@ -101,7 +101,7 @@ func scaleBilinear(src image.Image, dstW, dstH int) *image.RGBA {
 		scaleY = ((srcH - 1) << fpShift) / (dstH - 1)
 	}
 
-	for dy := 0; dy < dstH; dy++ {
+	for dy := range dstH {
 		syFP := dy * scaleY
 		sy0 := syFP >> fpShift
 		fy := syFP & (fpOne - 1)
@@ -113,7 +113,7 @@ func scaleBilinear(src image.Image, dstW, dstH int) *image.RGBA {
 		iy1 := (srcB.Min.Y + sy1 - rgbaSrc.Rect.Min.Y) * rgbaSrc.Stride
 		dstRow := dy * dst.Stride
 
-		for dx := 0; dx < dstW; dx++ {
+		for dx := range dstW {
 			sxFP := dx * scaleX
 			sx0 := sxFP >> fpShift
 			fx := sxFP & (fpOne - 1)
@@ -219,11 +219,11 @@ func fillRect(dst *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
 
 func drawBitmapText(dst *image.RGBA, x, y int, text string, c color.RGBA) {
 	curX := x
-	for i := 0; i < len(text); i++ {
+	for i := range len(text) {
 		glyph := glyph3x5(text[i])
-		for row := 0; row < 5; row++ {
+		for row := range 5 {
 			bits := glyph[row]
-			for col := 0; col < 3; col++ {
+			for col := range 3 {
 				if (bits>>(2-col))&1 != 0 {
 					px := curX + col
 					py := y + row

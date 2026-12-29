@@ -46,13 +46,17 @@ type serverDeps struct {
 }
 
 func main() {
+	if err := runMain(); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "cua-mcp: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runMain() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, &sdk.StdioTransport{}, serverDeps{}); err != nil {
-		fmt.Fprintf(os.Stderr, "cua-mcp: %v\n", err)
-		os.Exit(1)
-	}
+	return run(ctx, os.Args[1:], os.Stdout, os.Stderr, &sdk.StdioTransport{}, serverDeps{})
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, transport sdk.Transport, deps serverDeps) error {
@@ -78,7 +82,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, transport
 	}
 	defer func() {
 		if cerr := cleanup(); cerr != nil && stderr != nil {
-			fmt.Fprintf(stderr, "cua-mcp: shutdown error: %v\n", cerr)
+			_, _ = fmt.Fprintf(stderr, "cua-mcp: shutdown error: %v\n", cerr)
 		}
 	}()
 
@@ -114,6 +118,22 @@ func parseFlags(args []string) (cliConfig, error) {
 	if fs.NArg() > 0 {
 		return cliConfig{}, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
+
+	seen := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		seen[f.Name] = true
+	})
+
+	if seen["browser"] && !seen["desktop"] && cfg.browser {
+		cfg.desktop = false
+	}
+	if seen["desktop"] && !seen["browser"] && cfg.desktop {
+		cfg.browser = false
+	}
+	if !seen["browser-mode"] && strings.TrimSpace(cfg.cdpEndpoint) != "" {
+		cfg.browserMode = browserModeAttach
+	}
+
 	switch cfg.browserMode {
 	case browserModeManaged, browserModeAttach:
 	default:

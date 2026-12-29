@@ -210,6 +210,102 @@ func TestParseFlags(t *testing.T) {
 			t.Fatalf("unexpected error message: %v", err)
 		}
 	})
+
+	t.Run("domain_selection_and_browser_mode_inference", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name string
+			args []string
+			want cliConfig
+		}{
+			{
+				name: "browser_only",
+				args: []string{"--browser"},
+				want: cliConfig{
+					browser:     true,
+					desktop:     false,
+					headless:    true,
+					browserMode: "managed",
+				},
+			},
+			{
+				name: "desktop_only",
+				args: []string{"--desktop"},
+				want: cliConfig{
+					browser:     false,
+					desktop:     true,
+					headless:    true,
+					browserMode: "managed",
+				},
+			},
+			{
+				name: "desktop_false_keeps_browser",
+				args: []string{"--desktop=false"},
+				want: cliConfig{
+					browser:     true,
+					desktop:     false,
+					headless:    true,
+					browserMode: "managed",
+				},
+			},
+			{
+				name: "browser_false_keeps_desktop",
+				args: []string{"--browser=false"},
+				want: cliConfig{
+					browser:     false,
+					desktop:     true,
+					headless:    true,
+					browserMode: "managed",
+				},
+			},
+			{
+				name: "both_explicit",
+				args: []string{"--browser", "--desktop"},
+				want: cliConfig{
+					browser:     true,
+					desktop:     true,
+					headless:    true,
+					browserMode: "managed",
+				},
+			},
+			{
+				name: "cdp_endpoint_infers_attach",
+				args: []string{"--cdp-endpoint=ws://127.0.0.1:9222/devtools/browser/123"},
+				want: cliConfig{
+					browser:     true,
+					desktop:     true,
+					headless:    true,
+					browserMode: "attach",
+					cdpEndpoint: "ws://127.0.0.1:9222/devtools/browser/123",
+				},
+			},
+			{
+				name: "explicit_managed_overrides_cdp_inference",
+				args: []string{"--browser-mode=managed", "--cdp-endpoint=ws://127.0.0.1:9222/devtools/browser/123"},
+				want: cliConfig{
+					browser:     true,
+					desktop:     true,
+					headless:    true,
+					browserMode: "managed",
+					cdpEndpoint: "ws://127.0.0.1:9222/devtools/browser/123",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg, err := parseFlags(tc.args)
+				if err != nil {
+					t.Fatalf("parseFlags(%v): %v", tc.args, err)
+				}
+				if cfg != tc.want {
+					t.Fatalf("parseFlags(%v) = %+v, want %+v", tc.args, cfg, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestRunVersionFlag(t *testing.T) {
