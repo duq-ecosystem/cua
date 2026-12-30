@@ -2368,16 +2368,16 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 	}
 
 	for path, node := range map[dbus.ObjectPath]*gtk4MockNode{
-		atspiRootPath:                                   rootNode,
-		"/org/a11y/atspi/accessible/gtk4app":            appNode,
-		"/org/a11y/atspi/accessible/calcwin":            calcWin,
-		"/org/a11y/atspi/accessible/outer_box":          outerBox,
-		"/org/a11y/atspi/accessible/display":            displayNode,
-		"/org/a11y/atspi/accessible/inner_grid":         innerGrid,
-		"/org/a11y/atspi/accessible/entry_expr":         entryExpr,
-		"/org/a11y/atspi/accessible/btn_seven":          btnSeven,
-		"/org/a11y/atspi/accessible/btn_undo_disabled":  btnUndoDisabled,
-		"/org/a11y/atspi/accessible/hidden_btn":         hiddenBtn,
+		atspiRootPath:                                  rootNode,
+		"/org/a11y/atspi/accessible/gtk4app":           appNode,
+		"/org/a11y/atspi/accessible/calcwin":           calcWin,
+		"/org/a11y/atspi/accessible/outer_box":         outerBox,
+		"/org/a11y/atspi/accessible/display":           displayNode,
+		"/org/a11y/atspi/accessible/inner_grid":        innerGrid,
+		"/org/a11y/atspi/accessible/entry_expr":        entryExpr,
+		"/org/a11y/atspi/accessible/btn_seven":         btnSeven,
+		"/org/a11y/atspi/accessible/btn_undo_disabled": btnUndoDisabled,
+		"/org/a11y/atspi/accessible/hidden_btn":        hiddenBtn,
 	} {
 		_ = srvConn.Export(node, path, atspiIfaceAccessible)
 		_ = srvConn.Export(node, path, atspiIfaceApplication)
