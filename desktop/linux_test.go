@@ -5,7 +5,9 @@ package desktop
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -113,7 +116,7 @@ func TestATSPINodePruningAndStateDecoding(t *testing.T) {
 		containers := []string{
 			"panel", "filler", "frame", "window", "application",
 			"scroll pane", "viewport", "split pane", "layered pane",
-			"grouping", "section", "unknown", "redundant object",
+			"grouping", "section", "generic", "unknown", "redundant object",
 		}
 		for _, role := range containers {
 			for _, nActions := range []int{0, 2} {
@@ -1219,14 +1222,16 @@ func TestATSPIScreenReaderEnabledActivationAndWarmupOverDBus(t *testing.T) {
 }
 
 type fakeX11Win struct {
-	mapState byte
-	winClass uint16
-	parent   xproto.Window
-	bounds   cua.Rect
-	title    string
-	wmClass  string
-	types    []xproto.Atom
-	states   []xproto.Atom
+	mapState        byte
+	winClass        uint16
+	parent          xproto.Window
+	bounds          cua.Rect
+	title           string
+	wmClass         string
+	pid             uint32
+	gtkFrameExtents *[4]uint32
+	types           []xproto.Atom
+	states          []xproto.Atom
 }
 
 type fakeX11WireServer struct {
@@ -1246,6 +1251,10 @@ type fakeX11WireServer struct {
 	shiftPressed     bool
 	typedKeysyms     []xproto.Keysym
 	lastActiveSource uint32
+	pointerX         int
+	pointerY         int
+	clickedPoints    []image.Point
+	lastGetImageRect cua.Rect
 	onActivateReq    func(s *fakeX11WireServer, target xproto.Window)
 }
 
@@ -1345,9 +1354,11 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 		opInternAtom            = 16
 		opGetProperty           = 20
 		opSendEvent             = 25
+		opQueryPointer          = 38
 		opTranslateCoordinates  = 40
 		opSetInputFocus         = 42
 		opGetInputFocus         = 43
+		opGetImage              = 73
 		opQueryExtension        = 98
 		opChangeKeyboardMapping = 100
 		opGetKeyboardMapping    = 101
@@ -1512,6 +1523,44 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 				return
 			}
 
+		case opQueryPointer:
+			var rep [32]byte
+			rep[0] = 1
+			rep[1] = 1 // SameScreen
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[8:12], uint32(s.root))
+			s.mu.Lock()
+			px, py := s.pointerX, s.pointerY
+			s.mu.Unlock()
+			binary.LittleEndian.PutUint16(rep[16:18], uint16(int16(px)))
+			binary.LittleEndian.PutUint16(rep[18:20], uint16(int16(py)))
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opGetImage:
+			ix := int(int16(binary.LittleEndian.Uint16(req[8:10])))
+			iy := int(int16(binary.LittleEndian.Uint16(req[10:12])))
+			iw := int(binary.LittleEndian.Uint16(req[12:14]))
+			ih := int(binary.LittleEndian.Uint16(req[14:16]))
+			s.mu.Lock()
+			s.lastGetImageRect = cua.Rect{X: ix, Y: iy, W: iw, H: ih}
+			s.mu.Unlock()
+			pixBytes := iw * ih * 4
+			rep := make([]byte, 32+pixBytes)
+			rep[0] = 1
+			rep[1] = 24
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[4:8], uint32(pixBytes/4))
+			for off := 32; off+4 <= len(rep); off += 4 {
+				rep[off+0] = 0x50
+				rep[off+1] = 0x40
+				rep[off+2] = 0x30
+			}
+			if _, err := conn.Write(rep); err != nil {
+				return
+			}
+
 		case opTranslateCoordinates:
 			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
 			var rep [32]byte
@@ -1635,26 +1684,36 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 				evType := req[4]
 				kc := int(req[5])
 				s.mu.Lock()
-				base := (kc - int(s.minKC)) * s.perKC
-				if base >= 0 && base+s.perKC <= len(s.keymap) {
-					col := int(s.activeXKBGroup) * 2
-					if s.shiftPressed {
-						col++
+				switch evType {
+				case xproto.MotionNotify:
+					if len(req) >= 28 {
+						s.pointerX = int(int16(binary.LittleEndian.Uint16(req[24:26])))
+						s.pointerY = int(int16(binary.LittleEndian.Uint16(req[26:28])))
 					}
-					if col >= s.perKC {
-						col = 0
-					}
-					sym := s.keymap[base+col]
-					switch evType {
-					case xproto.KeyPress:
-						if sym == keysymShiftL {
-							s.shiftPressed = true
-						} else {
-							s.typedKeysyms = append(s.typedKeysyms, sym)
+				case xproto.ButtonPress:
+					s.clickedPoints = append(s.clickedPoints, image.Pt(s.pointerX, s.pointerY))
+				default:
+					base := (kc - int(s.minKC)) * s.perKC
+					if base >= 0 && base+s.perKC <= len(s.keymap) {
+						col := int(s.activeXKBGroup) * 2
+						if s.shiftPressed {
+							col++
 						}
-					case xproto.KeyRelease:
-						if sym == keysymShiftL {
-							s.shiftPressed = false
+						if col >= s.perKC {
+							col = 0
+						}
+						sym := s.keymap[base+col]
+						switch evType {
+						case xproto.KeyPress:
+							if sym == keysymShiftL {
+								s.shiftPressed = true
+							} else {
+								s.typedKeysyms = append(s.typedKeysyms, sym)
+							}
+						case xproto.KeyRelease:
+							if sym == keysymShiftL {
+								s.shiftPressed = false
+							}
 						}
 					}
 				}
@@ -1666,8 +1725,11 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 
 func (s *fakeX11WireServer) readProperty(win xproto.Window, prop xproto.Atom) (byte, xproto.Atom, []byte) {
 	atomClientList := s.intern("_NET_CLIENT_LIST")
+	atomClientListStacking := s.intern("_NET_CLIENT_LIST_STACKING")
 	atomActiveWin := s.intern("_NET_ACTIVE_WINDOW")
 	atomNetWMName := s.intern("_NET_WM_NAME")
+	atomNetWMPID := s.intern("_NET_WM_PID")
+	atomGTKFrameExtents := s.intern("_GTK_FRAME_EXTENTS")
 	atomUTF8 := s.intern("UTF8_STRING")
 	atomWMClass := s.intern("WM_CLASS")
 	atomWinType := s.intern("_NET_WM_WINDOW_TYPE")
@@ -1678,7 +1740,7 @@ func (s *fakeX11WireServer) readProperty(win xproto.Window, prop xproto.Atom) (b
 
 	if win == s.root {
 		switch prop {
-		case atomClientList:
+		case atomClientList, atomClientListStacking:
 			buf := make([]byte, len(s.clientList)*4)
 			for i, w := range s.clientList {
 				binary.LittleEndian.PutUint32(buf[i*4:], uint32(w))
@@ -1704,6 +1766,22 @@ func (s *fakeX11WireServer) readProperty(win xproto.Window, prop xproto.Atom) (b
 		return 8, atomUTF8, []byte(wInfo.title)
 	case atomWMClass:
 		return 8, xproto.AtomString, []byte(wInfo.wmClass + "\x00" + wInfo.wmClass + "\x00")
+	case atomNetWMPID:
+		if wInfo.pid == 0 {
+			return 0, 0, nil
+		}
+		var buf [4]byte
+		binary.LittleEndian.PutUint32(buf[:], wInfo.pid)
+		return 32, xproto.AtomCardinal, buf[:]
+	case atomGTKFrameExtents:
+		if wInfo.gtkFrameExtents == nil {
+			return 0, 0, nil
+		}
+		var buf [16]byte
+		for i, v := range wInfo.gtkFrameExtents {
+			binary.LittleEndian.PutUint32(buf[i*4:], v)
+		}
+		return 32, xproto.AtomCardinal, buf[:]
 	case atomWinType:
 		buf := make([]byte, len(wInfo.types)*4)
 		for i, a := range wInfo.types {
@@ -1962,5 +2040,687 @@ func TestZOrderOcclusionGeometryHelpers(t *testing.T) {
 	}
 	if id, ok := matchExcludedATSPIWindow(Window{Title: "Claude", App: "Claude"}, cands); !ok || id != "atspi::1.15:/org/a11y/atspi/accessible/1" {
 		t.Fatalf("matchExcludedATSPIWindow(unmapped by title) = (%q, %v)", id, ok)
+	}
+}
+
+func TestComputeWindowOriginAndGTK4WindowMatchingUnit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("gtk_frame_extents_parsing_and_origin_self_verification", func(t *testing.T) {
+		t.Parallel()
+
+		var extBytes [16]byte
+		binary.LittleEndian.PutUint32(extBytes[0:4], 26)
+		binary.LittleEndian.PutUint32(extBytes[4:8], 26)
+		binary.LittleEndian.PutUint32(extBytes[8:12], 26)
+		binary.LittleEndian.PutUint32(extBytes[12:16], 26)
+		l, r, top, btm, ok := parseGTKFrameExtents(extBytes[:])
+		if !ok || l != 26 || r != 26 || top != 26 || btm != 26 {
+			t.Fatalf("parseGTKFrameExtents = (%d,%d,%d,%d,%v), want (26,26,26,26,true)", l, r, top, btm, ok)
+		}
+		if _, _, _, _, bad := parseGTKFrameExtents(extBytes[:12]); bad {
+			t.Fatal("expected short _GTK_FRAME_EXTENTS buffer rejected")
+		}
+
+		raw := cua.Rect{X: 754, Y: 264, W: 412, H: 572}
+		visible := applyGTKFrameExtents(raw, l, r, top, btm)
+		wantVisible := cua.Rect{X: 780, Y: 290, W: 360, H: 520}
+		if visible != wantVisible {
+			t.Fatalf("applyGTKFrameExtents = %+v, want %+v", visible, wantVisible)
+		}
+		if unchanged := applyGTKFrameExtents(raw, 300, 300, 10, 10); unchanged != raw {
+			t.Fatalf("oversized extents should leave raw rect unchanged, got %+v", unchanged)
+		}
+
+		x11Win := Window{
+			ID:        "0x2a00003",
+			Bounds:    wantVisible,
+			RawBounds: raw,
+		}
+		// When GTK4 root widget extents match visible client card (360x520), pick Bounds origin (780, 290).
+		if ox, oy := computeWindowOrigin(x11Win, cua.Rect{X: 0, Y: 0, W: 360, H: 520}); ox != 780 || oy != 290 {
+			t.Fatalf("computeWindowOrigin(client-card match) = (%d,%d), want (780,290)", ox, oy)
+		}
+		// When AT-SPI root extents match outer surface (412x572), pick RawBounds origin (754, 264).
+		if ox, oy := computeWindowOrigin(x11Win, cua.Rect{X: 0, Y: 0, W: 412, H: 572}); ox != 754 || oy != 264 {
+			t.Fatalf("computeWindowOrigin(outer-surface match) = (%d,%d), want (754,264)", ox, oy)
+		}
+	})
+
+	t.Run("pid_bonus_and_window_relative_disjoint_matching", func(t *testing.T) {
+		t.Parallel()
+
+		target := Window{
+			ID:        "0x300",
+			Title:     "Calculator",
+			App:       "org.gnome.Calculator",
+			PID:       4242,
+			Bounds:    cua.Rect{X: 780, Y: 290, W: 360, H: 520},
+			RawBounds: cua.Rect{X: 754, Y: 264, W: 412, H: 572},
+		}
+		candidates := []Window{
+			{
+				ID:             "atspi::1.80:/org/a11y/atspi/accessible/1",
+				Title:          "Calculator",
+				App:            "gnome-calculator",
+				PID:            9999, // different process instance
+				Bounds:         cua.Rect{X: 0, Y: 0, W: 360, H: 520},
+				WindowRelative: true,
+			},
+			{
+				ID:             "atspi::1.81:/org/a11y/atspi/accessible/1",
+				Title:          "Calculator",
+				App:            "gnome-calculator",
+				PID:            4242, // exact PID match (+1200)
+				Bounds:         cua.Rect{X: 0, Y: 0, W: 360, H: 520},
+				WindowRelative: true,
+			},
+			{
+				ID:             "atspi::1.81:/org/a11y/atspi/accessible/2",
+				Title:          "Preferences",
+				App:            "gnome-calculator",
+				PID:            4242,
+				Bounds:         cua.Rect{X: 0, Y: 0, W: 900, H: 700}, // incompatible dimensions
+				WindowRelative: true,
+			},
+		}
+
+		gotID, ok := matchATSPIWindow(target, candidates)
+		if !ok || gotID != "atspi::1.81:/org/a11y/atspi/accessible/1" {
+			t.Fatalf("matchATSPIWindow(GTK4 PID+WindowRelative) = (%q, %v), want :1.81/1", gotID, ok)
+		}
+
+		// Conflicting metadata or incompatible dimensions must not match a disjoint WindowRelative candidate.
+		unrelated := Window{
+			ID:     "0x301",
+			Title:  "Terminal",
+			App:    "xterm",
+			PID:    7777,
+			Bounds: cua.Rect{X: 780, Y: 290, W: 360, H: 520},
+		}
+		if id, matched := matchATSPIWindow(unrelated, candidates); matched || id != "" {
+			t.Fatalf("expected unrelated X11 window not to match GTK4 candidates, got (%q, %v)", id, matched)
+		}
+		wrongSize := Window{
+			ID:     "0x302",
+			Title:  "Calculator",
+			App:    "org.gnome.Calculator",
+			PID:    4242,
+			Bounds: cua.Rect{X: 780, Y: 290, W: 1400, H: 900},
+		}
+		if id, matched := matchATSPIWindow(wrongSize, candidates[:2]); matched || id != "" {
+			t.Fatalf("expected incompatible-dimension X11 window not to match 360x520 GTK4 window, got (%q, %v)", id, matched)
+		}
+	})
+}
+
+type gtk4MockNode struct {
+	mu           sync.Mutex
+	role         string
+	name         string
+	toolkitName  string
+	toolkitVer   string
+	textVal      string
+	states       []uint32
+	screenBounds atspiExtents
+	winBounds    atspiExtents
+	children     []atspiObjRef
+	useFallback  bool
+	jitter       time.Duration
+	extentsCalls atomic.Int32
+}
+
+func (n *gtk4MockNode) maybeJitter() {
+	if n.jitter > 0 {
+		time.Sleep(n.jitter)
+	}
+}
+
+func (n *gtk4MockNode) GetRoleName() (string, *dbus.Error) {
+	n.maybeJitter()
+	return n.role, nil
+}
+
+func (n *gtk4MockNode) GetState() ([]uint32, *dbus.Error) {
+	n.maybeJitter()
+	return n.states, nil
+}
+
+func (n *gtk4MockNode) GetChildren() ([]atspiObjRef, *dbus.Error) {
+	n.maybeJitter()
+	if n.useFallback {
+		return nil, dbus.NewError("org.freedesktop.DBus.Error.UnknownMethod", []any{"GetChildren disabled"})
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]atspiObjRef, len(n.children))
+	copy(out, n.children)
+	return out, nil
+}
+
+func (n *gtk4MockNode) GetChildAtIndex(index int32) (atspiObjRef, *dbus.Error) {
+	n.maybeJitter()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if index < 0 || int(index) >= len(n.children) {
+		return atspiObjRef{}, dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{index})
+	}
+	return n.children[index], nil
+}
+
+func (n *gtk4MockNode) GetExtents(coordType uint32) (atspiExtents, *dbus.Error) {
+	n.extentsCalls.Add(1)
+	n.maybeJitter()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if coordType == atspiCoordWindow {
+		return n.winBounds, nil
+	}
+	return n.screenBounds, nil
+}
+
+func (n *gtk4MockNode) GrabFocus() (bool, *dbus.Error) {
+	return false, dbus.NewError("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0", []any{"NotSupported"})
+}
+
+func (n *gtk4MockNode) GetText(_, _ int32) (string, *dbus.Error) {
+	n.maybeJitter()
+	return n.textVal, nil
+}
+
+func (n *gtk4MockNode) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
+	n.maybeJitter()
+	switch iface {
+	case atspiIfaceApplication:
+		switch prop {
+		case "ToolkitName":
+			return dbus.MakeVariant(n.toolkitName), nil
+		case "Version":
+			return dbus.MakeVariant(n.toolkitVer), nil
+		}
+	case atspiIfaceAccessible:
+		switch prop {
+		case "Name":
+			return dbus.MakeVariant(n.name), nil
+		case "ChildCount":
+			n.mu.Lock()
+			c := len(n.children)
+			n.mu.Unlock()
+			return dbus.MakeVariant(int32(c)), nil
+		}
+	}
+	return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.UnknownProperty", []any{iface + "." + prop})
+}
+
+func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	busAddr := startPrivateDBusDaemon(t)
+	srvConn, err := dbus.Connect(busAddr)
+	if err != nil {
+		t.Fatalf("connect srvConn: %v", err)
+	}
+	t.Cleanup(func() { _ = srvConn.Close() })
+
+	if reply, rErr := srvConn.RequestName(atspiRegistryDest, dbus.NameFlagDoNotQueue); rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("RequestName(%s) = (%v, %v)", atspiRegistryDest, reply, rErr)
+	}
+
+	visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled) | (1 << atspiStateBitActive))
+	hiddenWord := uint32(1 << atspiStateBitEnabled)
+	srvName := srvConn.Names()[0]
+
+	// Simulate GTK4 (gtk/a11y/gtkatspicomponent.c):
+	// GetExtents(0) hardcodes X=0, Y=0 for both the top-level frame and every child widget,
+	// while GetExtents(1) returns exact window-relative (wx, wy, w, h).
+	rootNode := &gtk4MockNode{
+		role:   "desktop frame",
+		name:   "main",
+		states: []uint32{visWord},
+		children: []atspiObjRef{
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/gtk4app"},
+		},
+	}
+	appNode := &gtk4MockNode{
+		role:        "application",
+		name:        "gnome-calculator",
+		toolkitName: "GTK",
+		toolkitVer:  "4.14",
+		states:      []uint32{visWord},
+		children: []atspiObjRef{
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/calcwin"},
+		},
+	}
+	calcWin := &gtk4MockNode{
+		role:         "frame",
+		name:         "Calculator",
+		states:       []uint32{visWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 360, H: 520},
+		winBounds:    atspiExtents{X: 0, Y: 0, W: 360, H: 520},
+		children: []atspiObjRef{
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/outer_box"},
+		},
+	}
+	outerBox := &gtk4MockNode{
+		role:         "generic",
+		name:         "",
+		states:       []uint32{visWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 360, H: 520},
+		winBounds:    atspiExtents{X: 0, Y: 0, W: 360, H: 520},
+		children: []atspiObjRef{
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/display"},
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/inner_grid"},
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/hidden_btn"},
+		},
+	}
+	displayNode := &gtk4MockNode{
+		role:         "document text",
+		name:         "Result Display",
+		textVal:      "6×7=42",
+		states:       []uint32{visWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 320, H: 64},
+		winBounds:    atspiExtents{X: 20, Y: 48, W: 320, H: 64},
+	}
+	innerGrid := &gtk4MockNode{
+		role:         "generic",
+		name:         "   ",
+		states:       []uint32{visWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 320, H: 360},
+		winBounds:    atspiExtents{X: 20, Y: 120, W: 320, H: 360},
+		children: []atspiObjRef{
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/entry_expr"},
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/btn_seven"},
+		},
+	}
+	entryExpr := &gtk4MockNode{
+		role:         "entry",
+		name:         "Expression",
+		textVal:      "42",
+		states:       []uint32{visWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 240, H: 36},
+		winBounds:    atspiExtents{X: 20, Y: 130, W: 240, H: 36},
+	}
+	btnSeven := &gtk4MockNode{
+		role:         "push button",
+		name:         "7",
+		states:       []uint32{visWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 68, H: 52},
+		winBounds:    atspiExtents{X: 20, Y: 220, W: 68, H: 52},
+	}
+	hiddenBtn := &gtk4MockNode{
+		role:         "push button",
+		name:         "Hidden Scientific Button",
+		states:       []uint32{hiddenWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 68, H: 52},
+		winBounds:    atspiExtents{X: 100, Y: 220, W: 68, H: 52},
+	}
+
+	for path, node := range map[dbus.ObjectPath]*gtk4MockNode{
+		atspiRootPath:                           rootNode,
+		"/org/a11y/atspi/accessible/gtk4app":    appNode,
+		"/org/a11y/atspi/accessible/calcwin":    calcWin,
+		"/org/a11y/atspi/accessible/outer_box":  outerBox,
+		"/org/a11y/atspi/accessible/display":    displayNode,
+		"/org/a11y/atspi/accessible/inner_grid": innerGrid,
+		"/org/a11y/atspi/accessible/entry_expr": entryExpr,
+		"/org/a11y/atspi/accessible/btn_seven":  btnSeven,
+		"/org/a11y/atspi/accessible/hidden_btn": hiddenBtn,
+	} {
+		_ = srvConn.Export(node, path, atspiIfaceAccessible)
+		_ = srvConn.Export(node, path, atspiIfaceApplication)
+		_ = srvConn.Export(node, path, atspiIfaceComponent)
+		_ = srvConn.Export(node, path, atspiIfaceText)
+		_ = srvConn.Export(node, path, "org.freedesktop.DBus.Properties")
+	}
+
+	// Fake X11 server where the GTK4 window has raw outer X11 surface (754, 264, 412, 572)
+	// and _GTK_FRAME_EXTENTS = (26, 26, 26, 26) => visible card at (780, 290, 360, 520).
+	const (
+		rootWin = xproto.Window(0x50)
+		calcX11 = xproto.Window(0x100)
+	)
+	x11Srv := &fakeX11WireServer{
+		root:          rootWin,
+		minKC:         8,
+		maxKC:         24,
+		perKC:         4,
+		keymap:        make([]xproto.Keysym, (24-8+1)*4),
+		netActiveWin:  calcX11,
+		inputFocusWin: calcX11,
+		clientList:    []xproto.Window{calcX11},
+		pointerX:      50,
+		pointerY:      50,
+	}
+	atomNormal := x11Srv.intern("_NET_WM_WINDOW_TYPE_NORMAL")
+	frameExtents := [4]uint32{26, 26, 26, 26}
+	x11Srv.windows = map[xproto.Window]*fakeX11Win{
+		calcX11: {
+			mapState:        xproto.MapStateViewable,
+			winClass:        xproto.WindowClassInputOutput,
+			bounds:          cua.Rect{X: 754, Y: 264, W: 412, H: 572},
+			title:           "Calculator",
+			wmClass:         "org.gnome.Calculator",
+			pid:             uint32(os.Getpid()),
+			gtkFrameExtents: &frameExtents,
+			types:           []xproto.Atom{atomNormal},
+		},
+	}
+
+	x11Backend := startFakeX11WireServer(t, x11Srv)
+	atspi := newATSPIClient(func(k string) (string, bool) {
+		if k == "AT_SPI_BUS_ADDRESS" {
+			return busAddr, true
+		}
+		return "", false
+	})
+	t.Cleanup(func() { _ = atspi.Close() })
+
+	// Direct AT-SPI GrabFocus on GTK4 returns a clear NotSupported error.
+	if fErr := atspi.focusWindow(context.Background(), formatATSPIWindowID(srvName, "/org/a11y/atspi/accessible/calcwin")); fErr == nil || !strings.Contains(fErr.Error(), "not supported") {
+		t.Fatalf("expected clear NotSupported error from GTK4 AT-SPI GrabFocus, got %v", fErr)
+	}
+
+	drv := newDriver(&linuxBackend{
+		display: x11Backend,
+		atspi:   atspi,
+	})
+	ctx := context.Background()
+
+	// 1. Windows() exposes visible card Bounds (780,290,360,520) and hides internal fields from JSON.
+	wins, err := drv.Windows(ctx)
+	if err != nil || len(wins) != 1 {
+		t.Fatalf("Windows() = (%+v, %v)", wins, err)
+	}
+	wantWinBounds := cua.Rect{X: 780, Y: 290, W: 360, H: 520}
+	wantRawBounds := cua.Rect{X: 754, Y: 264, W: 412, H: 572}
+	if wins[0].Bounds != wantWinBounds || wins[0].RawBounds != wantRawBounds || wins[0].PID != os.Getpid() {
+		t.Fatalf("unexpected GTK4 X11 Window metadata: %+v", wins[0])
+	}
+	rawJSON, err := json.Marshal(wins[0])
+	if err != nil {
+		t.Fatalf("json.Marshal(Window): %v", err)
+	}
+	for _, forbidden := range []string{"PID", "pid", "RawBounds", "raw_bounds", "WindowRelative", "window_relative"} {
+		if strings.Contains(string(rawJSON), forbidden) {
+			t.Fatalf("Window JSON leaked internal field %q: %s", forbidden, string(rawJSON))
+		}
+	}
+
+	// 2. Full-desktop Snapshot (via WindowLayers) AND window-scoped Snapshot (WindowID="0x100"):
+	//    - prunes unnamed "generic" containers & hidden button without calling GetExtents on them;
+	//    - translates every GTK4 widget's GetExtents(1) by (780, 290) to exact global screen coordinates;
+	//    - crops window screenshot to visible 360x520 client card (without 26px CSD shadow).
+	fullSnap, err := drv.Snapshot(ctx, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("Snapshot(full) failed: %v", err)
+	}
+	winSnap, err := drv.Snapshot(ctx, SnapshotOptions{WindowID: "0x100", Vision: true, Marks: true})
+	if err != nil {
+		t.Fatalf("Snapshot(WindowID=0x100, Vision=true) failed: %v", err)
+	}
+	if !reflect.DeepEqual(fullSnap.Elements, winSnap.Elements) {
+		t.Fatalf("full vs window-scoped elements mismatch:\nfull=%+v\nwin=%+v", fullSnap.Elements, winSnap.Elements)
+	}
+	if outerBox.extentsCalls.Load() != 0 || innerGrid.extentsCalls.Load() != 0 || hiddenBtn.extentsCalls.Load() != 0 {
+		t.Fatalf("expected 0 GetExtents calls on unnamed generic containers and hidden nodes, got outer=%d inner=%d hidden=%d",
+			outerBox.extentsCalls.Load(), innerGrid.extentsCalls.Load(), hiddenBtn.extentsCalls.Load())
+	}
+
+	x11Srv.mu.Lock()
+	gotImgRect := x11Srv.lastGetImageRect
+	x11Srv.mu.Unlock()
+	if gotImgRect != wantWinBounds {
+		t.Fatalf("CaptureImage window crop = %+v, want visible card %+v (excluding 26px shadow)", gotImgRect, wantWinBounds)
+	}
+
+	wantByName := map[string]struct {
+		role   string
+		value  string
+		bounds cua.Rect
+	}{
+		"Calculator":     {role: "frame", bounds: cua.Rect{X: 780, Y: 290, W: 360, H: 520}},
+		"Result Display": {role: "textbox", value: "6×7=42", bounds: cua.Rect{X: 800, Y: 338, W: 320, H: 64}},
+		"Expression":     {role: "textbox", value: "42", bounds: cua.Rect{X: 800, Y: 420, W: 240, H: 36}},
+		"7":              {role: "button", bounds: cua.Rect{X: 800, Y: 510, W: 68, H: 52}},
+	}
+	if len(winSnap.Elements) != len(wantByName) {
+		t.Fatalf("expected %d kept elements (generic boxes & hidden pruned), got %d: %+v", len(wantByName), len(winSnap.Elements), winSnap.Elements)
+	}
+	var sevenRef string
+	for _, el := range winSnap.Elements {
+		want, exists := wantByName[el.Name]
+		if !exists {
+			t.Fatalf("unexpected element in GTK4 snapshot: %+v", el)
+		}
+		if el.Role != want.role || el.Value != want.value || el.Bounds != want.bounds {
+			t.Fatalf("element %q = %+v, want role=%q value=%q bounds=%+v", el.Name, el, want.role, want.value, want.bounds)
+		}
+		if el.Name == "7" {
+			sevenRef = "@" + el.Ref
+		}
+	}
+	if sevenRef == "" {
+		t.Fatal("button '7' missing from snapshot")
+	}
+
+	// 3. Move button "7" slightly inside the GTK4 window (GetExtents(1) -> (24, 226, 68, 52) while
+	//    GetExtents(0) remains hardcoded (0, 0, 68, 52)) and verify elem.Verify + Act click the exact
+	//    live global screen coordinate (780+24=804, 290+226=516, center=(838, 542))!
+	btnSeven.mu.Lock()
+	btnSeven.winBounds = atspiExtents{X: 24, Y: 226, W: 68, H: 52}
+	btnSeven.mu.Unlock()
+
+	var stepBounds cua.Rect
+	actRes, err := drv.Act(ctx, winSnap.ID, []cua.Action{
+		{Kind: cua.ActClick, Ref: sevenRef},
+	}, false, cua.Hooks{
+		OnStep: func(_ int, _ cua.Action, b *cua.Rect) {
+			if b != nil {
+				stepBounds = *b
+			}
+		},
+	})
+	if err != nil || actRes.Completed != 1 {
+		t.Fatalf("Act(click %s) = (%+v, %v)", sevenRef, actRes, err)
+	}
+	wantLiveBounds := cua.Rect{X: 804, Y: 516, W: 68, H: 52}
+	if stepBounds != wantLiveBounds {
+		t.Fatalf("elem.Verify live bounds = %+v, want %+v", stepBounds, wantLiveBounds)
+	}
+	x11Srv.mu.Lock()
+	clicks := append([]image.Point(nil), x11Srv.clickedPoints...)
+	x11Srv.mu.Unlock()
+	if len(clicks) != 1 || clicks[0] != image.Pt(838, 542) {
+		t.Fatalf("XTest clicked points = %+v, want [(838,542)]", clicks)
+	}
+}
+
+func TestConcurrentBFSPipelinedTraversalDeterminism(t *testing.T) {
+	t.Parallel()
+
+	busAddr := startPrivateDBusDaemon(t)
+	srvConn, err := dbus.Connect(busAddr)
+	if err != nil {
+		t.Fatalf("connect srvConn: %v", err)
+	}
+	t.Cleanup(func() { _ = srvConn.Close() })
+
+	if reply, rErr := srvConn.RequestName(atspiRegistryDest, dbus.NameFlagDoNotQueue); rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("RequestName(%s) = (%v, %v)", atspiRegistryDest, reply, rErr)
+	}
+
+	visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled))
+	srvName := srvConn.Names()[0]
+
+	nodes := make(map[dbus.ObjectPath]*gtk4MockNode)
+	winPath := dbus.ObjectPath("/org/a11y/atspi/accessible/det_win")
+	appPath := dbus.ObjectPath("/org/a11y/atspi/accessible/det_app")
+
+	nodes[atspiRootPath] = &gtk4MockNode{
+		role:     "desktop frame",
+		name:     "root",
+		states:   []uint32{visWord},
+		children: []atspiObjRef{{Name: srvName, Path: appPath}},
+	}
+	nodes[appPath] = &gtk4MockNode{
+		role:        "application",
+		name:        "DeterminismApp",
+		toolkitName: "GTK",
+		toolkitVer:  "4.16.0",
+		states:      []uint32{visWord},
+		children:    []atspiObjRef{{Name: srvName, Path: winPath}},
+	}
+
+	// Build a 4-level branching widget tree (6 sections x 4 generic boxes x 3 interactive controls = 97 nodes)
+	// with mixed GetChildren and ChildCount+GetChildAtIndex fallback and inverted per-branch jitter so fast
+	// later siblings finish ahead of earlier siblings on the D-Bus wire.
+	var sectionRefs []atspiObjRef
+	for s := range 6 {
+		secPath := dbus.ObjectPath(fmt.Sprintf("/org/a11y/atspi/accessible/sec_%d", s))
+		sectionRefs = append(sectionRefs, atspiObjRef{Name: srvName, Path: secPath})
+
+		var boxRefs []atspiObjRef
+		for b := range 4 {
+			boxPath := dbus.ObjectPath(fmt.Sprintf("/org/a11y/atspi/accessible/sec_%d_box_%d", s, b))
+			boxRefs = append(boxRefs, atspiObjRef{Name: srvName, Path: boxPath})
+
+			var leafRefs []atspiObjRef
+			for k := range 3 {
+				leafPath := dbus.ObjectPath(fmt.Sprintf("/org/a11y/atspi/accessible/sec_%d_box_%d_btn_%d", s, b, k))
+				leafRefs = append(leafRefs, atspiObjRef{Name: srvName, Path: leafPath})
+				nodes[leafPath] = &gtk4MockNode{
+					role:      "push button",
+					name:      fmt.Sprintf("Btn-%d-%d-%d", s, b, k),
+					states:    []uint32{visWord},
+					winBounds: atspiExtents{X: int32(10 + k*90), Y: int32(20 + s*60 + b*14), W: 80, H: 12},
+					jitter:    time.Duration((5-s)%3) * time.Millisecond,
+				}
+			}
+			nodes[boxPath] = &gtk4MockNode{
+				role:        "generic",
+				name:        "",
+				states:      []uint32{visWord},
+				winBounds:   atspiExtents{X: 0, Y: 0, W: 400, H: 50},
+				children:    leafRefs,
+				useFallback: b%2 == 1, // exercise ChildCount + pipelined GetChildAtIndex fallback too
+				jitter:      time.Duration((3-b)%3) * time.Millisecond,
+			}
+		}
+
+		nodes[secPath] = &gtk4MockNode{
+			role:      "panel",
+			name:      fmt.Sprintf("Section-%d", s),
+			states:    []uint32{visWord},
+			winBounds: atspiExtents{X: 0, Y: int32(s * 60), W: 400, H: 58},
+			children:  boxRefs,
+			jitter:    time.Duration(5-s) * 500 * time.Microsecond,
+		}
+	}
+
+	nodes[winPath] = &gtk4MockNode{
+		role:      "frame",
+		name:      "Determinism Window",
+		states:    []uint32{visWord},
+		winBounds: atspiExtents{X: 0, Y: 0, W: 500, H: 420},
+		children:  sectionRefs,
+	}
+
+	for path, node := range nodes {
+		_ = srvConn.Export(node, path, atspiIfaceAccessible)
+		_ = srvConn.Export(node, path, atspiIfaceApplication)
+		_ = srvConn.Export(node, path, atspiIfaceComponent)
+		_ = srvConn.Export(node, path, "org.freedesktop.DBus.Properties")
+	}
+
+	const (
+		rootWin = xproto.Window(0x50)
+		detWin  = xproto.Window(0x200)
+	)
+	x11Srv := &fakeX11WireServer{
+		root:          rootWin,
+		minKC:         8,
+		maxKC:         16,
+		perKC:         4,
+		keymap:        make([]xproto.Keysym, (16-8+1)*4),
+		netActiveWin:  detWin,
+		inputFocusWin: detWin,
+		clientList:    []xproto.Window{detWin},
+	}
+	atomNormal := x11Srv.intern("_NET_WM_WINDOW_TYPE_NORMAL")
+	x11Srv.windows = map[xproto.Window]*fakeX11Win{
+		detWin: {
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			bounds:   cua.Rect{X: 300, Y: 140, W: 500, H: 420},
+			title:    "Determinism Window",
+			wmClass:  "DeterminismApp",
+			pid:      uint32(os.Getpid()),
+			types:    []xproto.Atom{atomNormal},
+		},
+	}
+
+	x11Backend := startFakeX11WireServer(t, x11Srv)
+	atspi := newATSPIClient(func(k string) (string, bool) {
+		if k == "AT_SPI_BUS_ADDRESS" {
+			return busAddr, true
+		}
+		return "", false
+	})
+	t.Cleanup(func() { _ = atspi.Close() })
+
+	drv := newDriver(&linuxBackend{
+		display: x11Backend,
+		atspi:   atspi,
+	})
+	ctx := context.Background()
+
+	baseline, err := drv.Snapshot(ctx, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("baseline Snapshot failed: %v", err)
+	}
+	// Expect 1 frame + 6 named sections + (6*4*3 = 72) buttons = 79 elements in strict BFS level order!
+	if len(baseline.Elements) != 79 {
+		t.Fatalf("expected 79 elements (24 unnamed generic boxes pruned), got %d", len(baseline.Elements))
+	}
+	if baseline.Elements[0].Name != "Determinism Window" ||
+		baseline.Elements[1].Name != "Section-0" ||
+		baseline.Elements[6].Name != "Section-5" ||
+		baseline.Elements[7].Name != "Btn-0-0-0" ||
+		baseline.Elements[78].Name != "Btn-5-3-2" {
+		t.Fatalf("unexpected BFS element order: first=%+v sec0=%+v sec5=%+v btn0=%+v last=%+v",
+			baseline.Elements[0], baseline.Elements[1], baseline.Elements[6], baseline.Elements[7], baseline.Elements[78])
+	}
+
+	// Verify 100% deterministic @e1..@e79 order across repeated sequential and concurrent runs under -race.
+	const runs = 10
+	texts := make([]string, runs)
+	errs := make([]error, runs)
+	var wg sync.WaitGroup
+	wg.Add(runs)
+	for i := range runs {
+		go func(idx int) {
+			defer wg.Done()
+			s, sErr := drv.Snapshot(ctx, SnapshotOptions{})
+			if sErr != nil {
+				errs[idx] = sErr
+				return
+			}
+			// Strip snapshot=sN header so element lines @e1..@e79 are compared verbatim.
+			lines := strings.Split(s.Text(), "\n")
+			if len(lines) > 1 {
+				texts[idx] = strings.Join(lines[1:], "\n")
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	baseLines := strings.Join(strings.Split(baseline.Text(), "\n")[1:], "\n")
+	for i := range runs {
+		if errs[i] != nil {
+			t.Fatalf("concurrent Snapshot[%d] error: %v", i, errs[i])
+		}
+		if texts[i] != baseLines {
+			t.Fatalf("Snapshot[%d] element order drifted from baseline:\ngot:\n%s\nwant:\n%s", i, texts[i], baseLines)
+		}
 	}
 }

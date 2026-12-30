@@ -9,13 +9,53 @@ import (
 
 	"github.com/chromedp/cdproto/dom"
 	"github.com/chromedp/cdproto/input"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 )
 
+const focusEditableOrSelfJS = "function() {" + editableTargetHelpersJS + `
+  const el = this;
+  if (!el) return false;
+  let focusEl = el;
+  if (!isDirectlyEditable(el) && !findCustomValueSetter(el)) {
+    const inner = findEditableDescendant(el);
+    if (inner) {
+      focusEl = inner;
+    } else if (el.tagName === "LABEL" && el.control) {
+      focusEl = el.control;
+    }
+  }
+  const doc = focusEl.ownerDocument || document;
+  const getDeepActive = function(root) {
+    let a = root.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) {
+      a = a.shadowRoot.activeElement;
+    }
+    return a;
+  };
+  if (getDeepActive(doc) === focusEl) {
+    return true;
+  }
+  if (typeof focusEl.focus === "function") {
+    focusEl.focus({ preventScroll: true });
+  }
+  return getDeepActive(doc) === focusEl;
+}`
+
 func focusTargetIfRef(opCtx context.Context, target resolvedTarget) error {
 	if !target.hasRef {
 		return nil
+	}
+	if target.objectID != "" {
+		res, err := chromedp.Call(opCtx, runtime.CallFunctionOn, runtime.CallFunctionOnParams{
+			ObjectID:            target.objectID,
+			FunctionDeclaration: focusEditableOrSelfJS,
+			ReturnByValue:       boolPtr(true),
+		})
+		if err == nil && remoteBoolTrue(res) {
+			return nil
+		}
 	}
 	_, err := chromedp.Call(opCtx, dom.Focus, dom.FocusParams{BackendNodeID: target.backendID})
 	return err

@@ -12,6 +12,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -169,6 +171,7 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 	}
 
 	var targetBounds *cua.Rect
+	var transform atspiCoordTransform
 	if windowID != "" && !strings.HasPrefix(windowID, "atspi:") {
 		if wins, err := b.display.Windows(ctx); err == nil {
 			for _, w := range wins {
@@ -177,8 +180,9 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 					targetBounds = &bounds
 					matched := false
 					if atspiWins, aerr := b.atspi.topLevelWindows(ctx); aerr == nil {
-						if matchedID, ok := matchATSPIWindow(w, atspiWins); ok {
-							windowID = matchedID
+						if matchedWin, ok := matchATSPIWindowEntry(w, atspiWins); ok {
+							windowID = matchedWin.ID
+							transform = coordTransformForMatch(w, matchedWin)
 							matched = true
 						}
 					}
@@ -187,8 +191,9 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 							return nil, ctx.Err()
 						}
 						if atspiWins, aerr := b.atspi.topLevelWindows(ctx); aerr == nil {
-							if matchedID, ok := matchATSPIWindow(w, atspiWins); ok {
-								windowID = matchedID
+							if matchedWin, ok := matchATSPIWindowEntry(w, atspiWins); ok {
+								windowID = matchedWin.ID
+								transform = coordTransformForMatch(w, matchedWin)
 							}
 						}
 					}
@@ -198,7 +203,7 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 		}
 	}
 
-	elems, err := b.atspi.elements(ctx, windowID, targetBounds)
+	elems, err := b.atspi.elementsWithTransform(ctx, windowID, targetBounds, transform)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -210,13 +215,38 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 	return elems, nil
 }
 
+type layeredWalkTask struct {
+	windowID     string
+	targetBounds *cua.Rect
+	transform    atspiCoordTransform
+	occluders    []cua.Rect
+}
+
+const maxConcurrentWindowWalks = 4
+
 func (b *linuxBackend) unoccludedElements(ctx context.Context, ld linuxLayeredDisplay) ([]rawElement, bool, error) {
-	visible, excluded, err := ld.WindowLayers(ctx)
-	if err != nil || (len(visible) == 0 && len(excluded) == 0) {
+	var (
+		visible, excluded []Window
+		layerErr          error
+		atspiWins         []Window
+		atspiErr          error
+		initWG            sync.WaitGroup
+	)
+	initWG.Add(2)
+	go func() {
+		defer initWG.Done()
+		visible, excluded, layerErr = ld.WindowLayers(ctx)
+	}()
+	go func() {
+		defer initWG.Done()
+		atspiWins, atspiErr = b.atspi.topLevelWindows(ctx)
+	}()
+	initWG.Wait()
+
+	if layerErr != nil || (len(visible) == 0 && len(excluded) == 0) {
 		return nil, false, nil
 	}
-	atspiWins, err := b.atspi.topLevelWindows(ctx)
-	if err != nil || len(atspiWins) == 0 {
+	if atspiErr != nil || len(atspiWins) == 0 {
 		return nil, false, nil
 	}
 
@@ -233,25 +263,27 @@ func (b *linuxBackend) unoccludedElements(ctx context.Context, ld linuxLayeredDi
 
 	handledATSPI := make(map[string]bool, len(visible))
 	occluders := make([]cua.Rect, 0, len(visible))
-	var out []rawElement
+	var tasks []layeredWalkTask
 
 	for _, w := range visible {
 		if err := ctx.Err(); err != nil {
 			return nil, true, err
 		}
-		matchedID, ok := matchATSPIWindow(w, atspiWins)
-		if ok {
-			handledATSPI[matchedID] = true
-			if bus, _, pok := parseATSPIWindowID(matchedID); pok {
+		matchedWin, ok := matchATSPIWindowEntry(w, atspiWins)
+		if ok && !handledATSPI[matchedWin.ID] {
+			handledATSPI[matchedWin.ID] = true
+			if bus, _, pok := parseATSPIWindowID(matchedWin.ID); pok {
 				knownX11Bus[bus] = true
 			}
 			if !rectContainedInAny(w.Bounds, occluders) {
 				wBounds := w.Bounds
-				wElems, wErr := b.atspi.elements(ctx, matchedID, &wBounds)
-				if wErr != nil && ctx.Err() != nil {
-					return nil, true, ctx.Err()
-				}
-				out = appendUnoccludedElements(out, wElems, occluders)
+				occCopy := append([]cua.Rect(nil), occluders...)
+				tasks = append(tasks, layeredWalkTask{
+					windowID:     matchedWin.ID,
+					targetBounds: &wBounds,
+					transform:    coordTransformForMatch(w, matchedWin),
+					occluders:    occCopy,
+				})
 			}
 		}
 		if w.Bounds.W > 0 && w.Bounds.H > 0 {
@@ -263,6 +295,7 @@ func (b *linuxBackend) unoccludedElements(ctx context.Context, ld linuxLayeredDi
 		return nil, false, nil
 	}
 
+	finalOccluders := append([]cua.Rect(nil), occluders...)
 	for _, aw := range atspiWins {
 		if err := ctx.Err(); err != nil {
 			return nil, true, err
@@ -273,13 +306,60 @@ func (b *linuxBackend) unoccludedElements(ctx context.Context, ld linuxLayeredDi
 		if bus, _, pok := parseATSPIWindowID(aw.ID); pok && knownX11Bus[bus] {
 			continue
 		}
-		sElems, sErr := b.atspi.elements(ctx, aw.ID, nil)
-		if sErr != nil && ctx.Err() != nil {
-			return nil, true, ctx.Err()
+		if !aw.WindowRelative && rectContainedInAny(aw.Bounds, occluders) {
+			continue
 		}
-		out = appendUnoccludedElements(out, sElems, occluders)
+		var xf atspiCoordTransform
+		if aw.WindowRelative {
+			xf = atspiCoordTransform{coordType: atspiCoordWindow}
+		}
+		tasks = append(tasks, layeredWalkTask{
+			windowID:  aw.ID,
+			transform: xf,
+			occluders: finalOccluders,
+		})
 	}
 
+	if len(tasks) == 0 {
+		return nil, true, nil
+	}
+
+	taskElems := make([][]rawElement, len(tasks))
+	if len(tasks) == 1 {
+		elems, wErr := b.atspi.elementsWithTransform(ctx, tasks[0].windowID, tasks[0].targetBounds, tasks[0].transform)
+		if wErr != nil && ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		taskElems[0] = elems
+	} else {
+		workers := min(len(tasks), maxConcurrentWindowWalks)
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(tasks) || ctx.Err() != nil {
+						return
+					}
+					t := tasks[idx]
+					elems, _ := b.atspi.elementsWithTransform(ctx, t.windowID, t.targetBounds, t.transform)
+					taskElems[idx] = elems
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+	}
+
+	var out []rawElement
+	for idx, t := range tasks {
+		out = appendUnoccludedElements(out, taskElems[idx], t.occluders)
+	}
 	return out, true, nil
 }
 
@@ -420,17 +500,53 @@ func (b *linuxBackend) windowDigest(ctx context.Context) (uint64, error) {
 	return h.Sum64(), nil
 }
 
+func computeWindowOrigin(x11Win Window, atspiWinBounds cua.Rect) (int, int) {
+	if x11Win.RawBounds.W > 0 && x11Win.RawBounds.H > 0 && atspiWinBounds.W > 0 && atspiWinBounds.H > 0 {
+		boundsDiff := absInt(atspiWinBounds.W-x11Win.Bounds.W) + absInt(atspiWinBounds.H-x11Win.Bounds.H)
+		rawDiff := absInt(atspiWinBounds.W-x11Win.RawBounds.W) + absInt(atspiWinBounds.H-x11Win.RawBounds.H)
+		if rawDiff < boundsDiff {
+			return x11Win.RawBounds.X, x11Win.RawBounds.Y
+		}
+	}
+	return x11Win.Bounds.X, x11Win.Bounds.Y
+}
+
+func coordTransformForMatch(x11Win, atspiWin Window) atspiCoordTransform {
+	if !atspiWin.WindowRelative {
+		return atspiCoordTransform{coordType: atspiCoordScreen}
+	}
+	ox, oy := computeWindowOrigin(x11Win, atspiWin.Bounds)
+	return atspiCoordTransform{
+		coordType: atspiCoordWindow,
+		offsetX:   ox,
+		offsetY:   oy,
+	}
+}
+
 func matchATSPIWindow(target Window, candidates []Window) (string, bool) {
+	w, ok := matchATSPIWindowEntry(target, candidates)
+	if !ok {
+		return "", false
+	}
+	return w.ID, true
+}
+
+func matchATSPIWindowEntry(target Window, candidates []Window) (Window, bool) {
 	targetTitle := strings.TrimSpace(target.Title)
 	targetTitleLower := strings.ToLower(targetTitle)
 	targetApp := strings.TrimSpace(target.App)
 
-	bestID := ""
+	var best Window
 	bestScore := 0
 	found := false
 
 	for _, cand := range candidates {
-		if cand.ID == "" || !rectsIntersect(target.Bounds, cand.Bounds) {
+		if cand.ID == "" {
+			continue
+		}
+		intersects := rectsIntersect(target.Bounds, cand.Bounds) ||
+			(target.RawBounds.W > 0 && target.RawBounds.H > 0 && rectsIntersect(target.RawBounds, cand.Bounds))
+		if !intersects && !cand.WindowRelative {
 			continue
 		}
 
@@ -439,6 +555,10 @@ func matchATSPIWindow(target Window, candidates []Window) (string, bool) {
 
 		score := 0
 		matchedMeta := false
+		if target.PID > 0 && cand.PID > 0 && target.PID == cand.PID {
+			score += 1200
+			matchedMeta = true
+		}
 		if targetTitle != "" && candTitle != "" {
 			switch {
 			case candTitle == targetTitle:
@@ -455,32 +575,103 @@ func matchATSPIWindow(target Window, candidates []Window) (string, bool) {
 				}
 			}
 		}
-		if targetApp != "" && candApp != "" && strings.EqualFold(candApp, targetApp) {
+		if appsMatch(targetApp, candApp) {
 			score += 300
 			matchedMeta = true
 		}
 
-		edgeDiff := absInt(target.Bounds.X-cand.Bounds.X) +
-			absInt(target.Bounds.Y-cand.Bounds.Y) +
-			absInt(target.Bounds.W-cand.Bounds.W) +
-			absInt(target.Bounds.H-cand.Bounds.H)
-		if !matchedMeta {
-			targetHasMeta := targetTitle != "" || targetApp != ""
-			candHasMeta := candTitle != "" || candApp != ""
-			if (targetHasMeta && candHasMeta) || edgeDiff > 128 {
+		if cand.WindowRelative && (target.Bounds.X != 0 || target.Bounds.Y != 0 || !intersects) {
+			sizeDiff, dimOK := compatibleWindowDimensions(target, cand.Bounds)
+			if !matchedMeta || !dimOK {
 				continue
 			}
+			score -= sizeDiff + 10
+		} else {
+			if cand.WindowRelative {
+				if _, dimOK := compatibleWindowDimensions(target, cand.Bounds); !dimOK {
+					continue
+				}
+			}
+			edgeDiff := bestWindowEdgeDiff(target, cand.Bounds)
+			if !matchedMeta {
+				targetHasMeta := targetTitle != "" || targetApp != ""
+				candHasMeta := candTitle != "" || candApp != ""
+				if (targetHasMeta && candHasMeta) || edgeDiff > 128 {
+					continue
+				}
+			}
+			score -= edgeDiff
 		}
 
-		score -= edgeDiff
 		if !found || score > bestScore {
 			bestScore = score
-			bestID = cand.ID
+			best = cand
 			found = true
 		}
 	}
 
-	return bestID, found
+	return best, found
+}
+
+func compatibleWindowDimensions(target Window, cand cua.Rect) (int, bool) {
+	if cand.W <= 0 || cand.H <= 0 || target.Bounds.W <= 0 || target.Bounds.H <= 0 {
+		return 0, false
+	}
+	dw := absInt(target.Bounds.W - cand.W)
+	dh := absInt(target.Bounds.H - cand.H)
+	bestDiff := dw + dh
+	bestOK := dw <= 128 && dh <= 128 && bestDiff <= 192
+	if target.RawBounds.W > 0 && target.RawBounds.H > 0 {
+		rdw := absInt(target.RawBounds.W - cand.W)
+		rdh := absInt(target.RawBounds.H - cand.H)
+		rawDiff := rdw + rdh
+		rawOK := rdw <= 128 && rdh <= 128 && rawDiff <= 192
+		if rawDiff < bestDiff {
+			bestDiff = rawDiff
+		}
+		if rawOK {
+			bestOK = true
+		}
+	}
+	return bestDiff, bestOK
+}
+
+func bestWindowEdgeDiff(target Window, cand cua.Rect) int {
+	diff := absInt(target.Bounds.X-cand.X) +
+		absInt(target.Bounds.Y-cand.Y) +
+		absInt(target.Bounds.W-cand.W) +
+		absInt(target.Bounds.H-cand.H)
+	if target.RawBounds.W > 0 && target.RawBounds.H > 0 {
+		rawDiff := absInt(target.RawBounds.X-cand.X) +
+			absInt(target.RawBounds.Y-cand.Y) +
+			absInt(target.RawBounds.W-cand.W) +
+			absInt(target.RawBounds.H-cand.H)
+		if rawDiff < diff {
+			diff = rawDiff
+		}
+	}
+	return diff
+}
+
+func appsMatch(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	aBase := appBaseToken(a)
+	bBase := appBaseToken(b)
+	return len(aBase) >= 3 && strings.EqualFold(aBase, bBase)
+}
+
+func appBaseToken(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.LastIndexByte(s, '.'); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	s = strings.TrimPrefix(strings.ToLower(s), "gnome-")
+	return strings.ReplaceAll(s, "-", "")
 }
 
 func absInt(v int) int {

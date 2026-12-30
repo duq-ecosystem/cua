@@ -54,12 +54,15 @@ type Config struct {
 
 // Window describes a top-level graphical window on the desktop.
 type Window struct {
-	ID      string   `json:"id"`
-	Title   string   `json:"title"`
-	App     string   `json:"app,omitempty"`
-	Focused bool     `json:"focused,omitempty"`
-	Monitor int      `json:"monitor,omitempty"`
-	Bounds  cua.Rect `json:"bounds"`
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	App            string   `json:"app,omitempty"`
+	Focused        bool     `json:"focused,omitempty"`
+	Monitor        int      `json:"monitor,omitempty"`
+	Bounds         cua.Rect `json:"bounds"`
+	RawBounds      cua.Rect `json:"-"`
+	PID            int      `json:"-"`
+	WindowRelative bool     `json:"-"`
 }
 
 // SnapshotOptions configures desktop accessibility and visual capture.
@@ -287,9 +290,32 @@ func (d *driver) Close() error {
 }
 
 func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapshot, error) {
-	rawElems, err := d.backend.Elements(ctx, opts.WindowID)
-	if err != nil {
-		return cua.Snapshot{}, err
+	var (
+		rawElems []rawElement
+		elemErr  error
+		img      image.Image
+		originX  int
+		originY  int
+		capErr   error
+	)
+
+	if opts.Vision {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			rawElems, elemErr = d.backend.Elements(ctx, opts.WindowID)
+		}()
+		go func() {
+			defer wg.Done()
+			img, originX, originY, capErr = d.backend.CaptureImage(ctx, opts.Crop, opts.WindowID)
+		}()
+		wg.Wait()
+	} else {
+		rawElems, elemErr = d.backend.Elements(ctx, opts.WindowID)
+	}
+	if elemErr != nil {
+		return cua.Snapshot{}, elemErr
 	}
 
 	hasCrop := opts.Crop != nil && opts.Crop.W > 0 && opts.Crop.H > 0
@@ -328,9 +354,8 @@ func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapsh
 	}
 
 	if opts.Vision {
-		img, originX, originY, err := d.backend.CaptureImage(ctx, opts.Crop, opts.WindowID)
-		if err != nil {
-			return cua.Snapshot{}, err
+		if capErr != nil {
+			return cua.Snapshot{}, capErr
 		}
 		var markElems []cua.Element
 		if opts.Marks {

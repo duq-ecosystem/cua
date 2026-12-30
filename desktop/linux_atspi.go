@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duq-ecosystem/cua"
@@ -23,11 +24,15 @@ const (
 	atspiRootPath     = dbus.ObjectPath("/org/a11y/atspi/accessible/root")
 	atspiNullPath     = dbus.ObjectPath("/org/a11y/atspi/null")
 
-	atspiIfaceAccessible = "org.a11y.atspi.Accessible"
-	atspiIfaceComponent  = "org.a11y.atspi.Component"
-	atspiIfaceAction     = "org.a11y.atspi.Action"
-	atspiIfaceText       = "org.a11y.atspi.Text"
-	atspiIfaceValue      = "org.a11y.atspi.Value"
+	atspiIfaceAccessible  = "org.a11y.atspi.Accessible"
+	atspiIfaceApplication = "org.a11y.atspi.Application"
+	atspiIfaceComponent   = "org.a11y.atspi.Component"
+	atspiIfaceAction      = "org.a11y.atspi.Action"
+	atspiIfaceText        = "org.a11y.atspi.Text"
+	atspiIfaceValue       = "org.a11y.atspi.Value"
+
+	atspiCoordScreen uint32 = 0
+	atspiCoordWindow uint32 = 1
 
 	atspiStateBitActive    uint = 1
 	atspiStateBitChecked   uint = 4
@@ -38,8 +43,10 @@ const (
 	atspiStateBitShowing   uint = 25
 	atspiStateBitVisible   uint = 30
 
-	maxATSPIDepth = 64
-	maxATSPINodes = 2500
+	maxATSPIDepth        = 64
+	maxATSPINodes        = 2500
+	atspiWalkConcurrency = 16
+	atspiAppConcurrency  = 8
 
 	atspiActivationWindow        = 2 * time.Second
 	atspiActivationWarmupTimeout = 800 * time.Millisecond
@@ -57,6 +64,24 @@ type atspiExtents struct {
 	Y int32
 	W int32
 	H int32
+}
+
+type atspiCoordTransform struct {
+	coordType uint32
+	offsetX   int
+	offsetY   int
+}
+
+func (t atspiCoordTransform) apply(r cua.Rect) cua.Rect {
+	if r.W <= 0 || r.H <= 0 {
+		return r
+	}
+	return cua.Rect{
+		X: r.X + t.offsetX,
+		Y: r.Y + t.offsetY,
+		W: r.W,
+		H: r.H,
+	}
 }
 
 type atspiNodeInfo struct {
@@ -216,11 +241,20 @@ func connectSessionDBus(env func(string) (string, bool)) (*dbus.Conn, error) {
 }
 
 func (c *atspiClient) elements(ctx context.Context, windowID string, targetBounds *cua.Rect) ([]rawElement, error) {
+	return c.elementsWithTransform(ctx, windowID, targetBounds, atspiCoordTransform{})
+}
+
+func (c *atspiClient) elementsWithTransform(
+	ctx context.Context,
+	windowID string,
+	targetBounds *cua.Rect,
+	transform atspiCoordTransform,
+) ([]rawElement, error) {
 	conn, err := c.connection(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.walkElements(ctx, conn, windowID, targetBounds)
+	out, err := c.walkElements(ctx, conn, windowID, targetBounds, transform)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +269,7 @@ func (c *atspiClient) elements(ctx context.Context, windowID string, targetBound
 				return nil, ctx.Err()
 			}
 			var walkErr error
-			out, walkErr = c.walkElements(ctx, conn, windowID, targetBounds)
+			out, walkErr = c.walkElements(ctx, conn, windowID, targetBounds, transform)
 			if walkErr != nil {
 				return nil, walkErr
 			}
@@ -244,87 +278,323 @@ func (c *atspiClient) elements(ctx context.Context, windowID string, targetBound
 	return out, nil
 }
 
-func (c *atspiClient) walkElements(ctx context.Context, conn *dbus.Conn, windowID string, targetBounds *cua.Rect) ([]rawElement, error) {
+type atspiWalkFrame struct {
+	ref      atspiObjRef
+	depth    int
+	skipNode bool
+}
 
+type atspiPendingBurst2 struct {
+	ref      atspiObjRef
+	role     string
+	name     string
+	states   []uint32
+	extCall  *dbus.Call
+	textCall *dbus.Call
+	valCall  *dbus.Call
+}
+
+type atspiWalkResult struct {
+	pending  *atspiPendingBurst2
+	children []atspiObjRef
+}
+
+type atspiNodeFuture struct {
+	ref      atspiObjRef
+	key      string
+	pending  *atspiPendingBurst2
+	children []*atspiNodeFuture
+}
+
+type atspiQueueItem struct {
+	fut      *atspiNodeFuture
+	depth    int
+	skipNode bool
+}
+
+func (c *atspiClient) walkElements(
+	ctx context.Context,
+	conn *dbus.Conn,
+	windowID string,
+	targetBounds *cua.Rect,
+	transform atspiCoordTransform,
+) ([]rawElement, error) {
 	startRef := atspiObjRef{Name: atspiRegistryDest, Path: atspiRootPath}
 	startIsRoot := true
 	if busName, objPath, ok := parseATSPIWindowID(windowID); ok {
 		startRef = atspiObjRef{Name: busName, Path: objPath}
 		startIsRoot = false
 	}
-
-	type walkFrame struct {
-		ref    atspiObjRef
-		depth  int
-		isRoot bool
+	if startRef.Name == "" || startRef.Path == "" || startRef.Path == atspiNullPath {
+		return nil, nil
 	}
 
-	stack := []walkFrame{{ref: startRef, depth: 0, isRoot: startIsRoot}}
-	visited := make(map[string]struct{})
-	var out []rawElement
+	var (
+		qMu    sync.Mutex
+		qCond  = sync.NewCond(&qMu)
+		queue  = make([]atspiQueueItem, 0, 128)
+		qHead  int
+		active int
+		memo   = make(map[string]*atspiNodeFuture, 128)
+	)
 
-	for len(stack) > 0 && len(visited) < maxATSPINodes {
+	stopWake := context.AfterFunc(ctx, func() {
+		qMu.Lock()
+		qCond.Broadcast()
+		qMu.Unlock()
+	})
+	defer stopWake()
+
+	schedule := func(ref atspiObjRef, depth int, skipNode bool) *atspiNodeFuture {
+		if ref.Name == "" || ref.Path == "" || ref.Path == atspiNullPath {
+			return nil
+		}
+		key := ref.Name + "\x00" + string(ref.Path)
+		qMu.Lock()
+		if existing, ok := memo[key]; ok {
+			qMu.Unlock()
+			return existing
+		}
+		if len(memo) >= maxATSPINodes*2 {
+			qMu.Unlock()
+			return nil
+		}
+		fut := &atspiNodeFuture{
+			ref: ref,
+			key: key,
+		}
+		memo[key] = fut
+		queue = append(queue, atspiQueueItem{
+			fut:      fut,
+			depth:    depth,
+			skipNode: skipNode,
+		})
+		qCond.Signal()
+		qMu.Unlock()
+		return fut
+	}
+
+	rootFut := schedule(startRef, 0, startIsRoot)
+	if rootFut == nil {
+		return nil, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(atspiWalkConcurrency)
+	for range atspiWalkConcurrency {
+		go func() {
+			defer wg.Done()
+			for {
+				qMu.Lock()
+				for qHead >= len(queue) && active > 0 && ctx.Err() == nil {
+					qCond.Wait()
+				}
+				if qHead >= len(queue) || ctx.Err() != nil {
+					qMu.Unlock()
+					return
+				}
+				item := queue[qHead]
+				queue[qHead] = atspiQueueItem{}
+				qHead++
+				if qHead > 64 && qHead*2 >= len(queue) {
+					copy(queue, queue[qHead:])
+					queue = queue[:len(queue)-qHead]
+					qHead = 0
+				}
+				active++
+				qMu.Unlock()
+
+				res := c.inspectWalkFrame(ctx, conn, atspiWalkFrame{
+					ref:      item.fut.ref,
+					depth:    item.depth,
+					skipNode: item.skipNode,
+				}, transform)
+
+				item.fut.pending = res.pending
+				if item.depth < maxATSPIDepth && len(res.children) > 0 && ctx.Err() == nil {
+					childDepth := item.depth + 1
+					childSkip := startIsRoot && childDepth == 1
+					childFuts := make([]*atspiNodeFuture, 0, len(res.children))
+					for _, ch := range res.children {
+						if cf := schedule(ch, childDepth, childSkip); cf != nil {
+							childFuts = append(childFuts, cf)
+						}
+					}
+					item.fut.children = childFuts
+				}
+
+				qMu.Lock()
+				active--
+				if (qHead >= len(queue) && active == 0) || ctx.Err() != nil {
+					qCond.Broadcast()
+				}
+				qMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Deterministic BFS assembly over the fetched node futures.
+	type bfsEntry struct {
+		fut   *atspiNodeFuture
+		depth int
+	}
+	visited := make(map[string]struct{}, min(len(memo), maxATSPINodes))
+	visited[rootFut.key] = struct{}{}
+	bfs := make([]bfsEntry, 0, min(len(memo), maxATSPINodes))
+	bfs = append(bfs, bfsEntry{fut: rootFut, depth: 0})
+
+	var out []rawElement
+	for head := 0; head < len(bfs); head++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		frame := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		if frame.ref.Name == "" || frame.ref.Path == "" || frame.ref.Path == atspiNullPath {
-			continue
-		}
-		key := frame.ref.Name + "\x00" + string(frame.ref.Path)
-		if _, seen := visited[key]; seen {
-			continue
-		}
-		visited[key] = struct{}{}
-
-		var elem rawElement
-		var keep, traverse bool
-
-		if frame.isRoot || (startIsRoot && frame.depth == 1) {
-			keep, traverse = false, true
-		} else {
-			info, err := c.readNodeInfo(ctx, conn, frame.ref)
-			if err != nil {
-				continue
+		cur := bfs[head]
+		if p := cur.fut.pending; p != nil {
+			var bounds cua.Rect
+			if rawExt, err := storeATSPIExtents(p.extCall); err == nil {
+				bounds = transform.apply(rawExt)
 			}
-			elem, keep, traverse = pruneATSPINode(info)
-			if keep {
-				if targetBounds == nil || rectsIntersect(elem.Bounds, *targetBounds) {
-					busName := frame.ref.Name
-					objPath := frame.ref.Path
-					elem.Verify = func(vctx context.Context) (cua.Rect, bool) {
-						return c.verifyNode(vctx, busName, objPath)
-					}
-					out = append(out, elem)
+
+			var val string
+			if p.textCall != nil {
+				if t := storeCallString(p.textCall); t != "" {
+					val = t
 				}
 			}
+			if val == "" && p.valCall != nil {
+				<-p.valCall.Done
+				if p.valCall.Err == nil {
+					var v dbus.Variant
+					if p.valCall.Store(&v) == nil {
+						if f, ok := variantToFloat64(v); ok {
+							val = strconv.FormatFloat(f, 'f', -1, 64)
+						}
+					}
+				}
+			}
+
+			elem, keep, _ := pruneATSPINode(atspiNodeInfo{
+				Role:   p.role,
+				Name:   p.name,
+				Value:  val,
+				States: p.states,
+				Bounds: bounds,
+			})
+			if keep && (targetBounds == nil || rectsIntersect(elem.Bounds, *targetBounds)) {
+				busName := p.ref.Name
+				objPath := p.ref.Path
+				xf := transform
+				elem.Verify = func(vctx context.Context) (cua.Rect, bool) {
+					return c.verifyNode(vctx, busName, objPath, xf)
+				}
+				out = append(out, elem)
+			}
 		}
 
-		if !traverse || frame.depth >= maxATSPIDepth {
+		if cur.depth >= maxATSPIDepth {
 			continue
 		}
-
-		children, err := getATSPIChildren(ctx, conn, frame.ref)
-		if err != nil {
-			continue
-		}
-		for i := len(children) - 1; i >= 0; i-- {
-			child := children[i]
-			if child.Name == "" || child.Path == "" || child.Path == atspiNullPath {
+		for _, childFut := range cur.fut.children {
+			if len(visited) >= maxATSPINodes {
+				break
+			}
+			if _, seen := visited[childFut.key]; seen {
 				continue
 			}
-			stack = append(stack, walkFrame{
-				ref:    child,
-				depth:  frame.depth + 1,
-				isRoot: false,
-			})
+			visited[childFut.key] = struct{}{}
+			bfs = append(bfs, bfsEntry{fut: childFut, depth: cur.depth + 1})
 		}
 	}
 
 	return out, nil
+}
+
+func (c *atspiClient) inspectWalkFrame(
+	ctx context.Context,
+	conn *dbus.Conn,
+	frame atspiWalkFrame,
+	transform atspiCoordTransform,
+) atspiWalkResult {
+	if frame.skipNode {
+		if frame.depth >= maxATSPIDepth {
+			return atspiWalkResult{}
+		}
+		children, err := getATSPIChildren(ctx, conn, frame.ref)
+		if err != nil {
+			return atspiWalkResult{}
+		}
+		return atspiWalkResult{children: children}
+	}
+
+	obj := conn.Object(frame.ref.Name, frame.ref.Path)
+
+	// Burst 1: pipeline State, RoleName, Name, and Children in a single D-Bus round-trip.
+	stateCall := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1))
+	roleCall := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetRoleName", 0, make(chan *dbus.Call, 1))
+	nameCall := obj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name")
+	var childrenCall *dbus.Call
+	if frame.depth < maxATSPIDepth {
+		childrenCall = obj.GoWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
+	}
+
+	<-stateCall.Done
+	var states []uint32
+	if stateCall.Err != nil || stateCall.Store(&states) != nil {
+		return atspiWalkResult{}
+	}
+	if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
+		return atspiWalkResult{}
+	}
+
+	role := storeCallString(roleCall)
+	name := storeCallVariantString(nameCall)
+
+	resolveChildren := func() []atspiObjRef {
+		if childrenCall == nil {
+			return nil
+		}
+		children, err := resolveATSPIChildrenCall(ctx, obj, childrenCall)
+		if err != nil {
+			return nil
+		}
+		return children
+	}
+
+	// Unnamed layout containers (including GTK4 "generic") are pruned during traversal:
+	// skip Burst 2 completely (0 extra D-Bus calls).
+	if isATSPIContainerRole(role) && strings.TrimSpace(name) == "" {
+		return atspiWalkResult{children: resolveChildren()}
+	}
+
+	// Burst 2: fire Extents and optional Text/Value asynchronously so deeper BFS levels
+	// do not stall waiting on Burst 2 replies; results are collected in deterministic BFS order.
+	lowerRole := strings.ToLower(strings.TrimSpace(role))
+	extCall := obj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), transform.coordType)
+	var textCall, valCall *dbus.Call
+	if isATSPITextRole(lowerRole) {
+		textCall = obj.GoWithContext(ctx, atspiIfaceText+".GetText", 0, make(chan *dbus.Call, 1), int32(0), int32(512))
+	}
+	if isATSPIValueRole(lowerRole) {
+		valCall = obj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceValue, "CurrentValue")
+	}
+
+	return atspiWalkResult{
+		pending: &atspiPendingBurst2{
+			ref:      frame.ref,
+			role:     role,
+			name:     name,
+			states:   states,
+			extCall:  extCall,
+			textCall: textCall,
+			valCall:  valCall,
+		},
+		children: resolveChildren(),
+	}
 }
 
 func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
@@ -334,56 +604,207 @@ func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
 	}
 
 	apps, err := getATSPIChildren(ctx, conn, atspiObjRef{Name: atspiRegistryDest, Path: atspiRootPath})
-	if err != nil {
+	if err != nil || len(apps) == 0 {
+		return nil, err
+	}
+
+	perApp := make([][]Window, len(apps))
+	if len(apps) == 1 {
+		perApp[0] = inspectATSPIAppWindows(ctx, conn, apps[0])
+	} else {
+		workers := min(len(apps), atspiAppConcurrency)
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(apps) || ctx.Err() != nil {
+						return
+					}
+					perApp[idx] = inspectATSPIAppWindows(ctx, conn, apps[idx])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	var wins []Window
-	for _, app := range apps {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if app.Name == "" || app.Path == "" || app.Path == atspiNullPath {
-			continue
-		}
-		appName := getATSPIStringProp(ctx, conn, app, atspiIfaceAccessible, "Name")
+	for _, appWins := range perApp {
+		wins = append(wins, appWins...)
+	}
+	return wins, nil
+}
 
-		children, err := getATSPIChildren(ctx, conn, app)
-		if err != nil {
-			continue
-		}
-		for _, child := range children {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if child.Name == "" || child.Path == "" || child.Path == atspiNullPath {
-				continue
-			}
-			role := strings.ToLower(strings.TrimSpace(getATSPIRoleName(ctx, conn, child)))
-			title := strings.TrimSpace(getATSPIStringProp(ctx, conn, child, atspiIfaceAccessible, "Name"))
-			if !isATSPITopLevelWindowRole(role, title) {
-				continue
-			}
-			states, err := getATSPIStates(ctx, conn, child)
-			if err != nil || !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
-				continue
-			}
-			bounds, err := getATSPIExtents(ctx, conn, child)
-			if err != nil || bounds.W <= 0 || bounds.H <= 0 {
-				continue
-			}
-			focused := hasATSPIState(states, atspiStateBitFocused) || hasATSPIState(states, atspiStateBitActive)
-			wins = append(wins, Window{
-				ID:      formatATSPIWindowID(child.Name, child.Path),
-				Title:   title,
-				App:     strings.TrimSpace(appName),
-				Focused: focused,
-				Bounds:  bounds,
-			})
+func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRef) []Window {
+	if app.Name == "" || app.Path == "" || app.Path == atspiNullPath || ctx.Err() != nil {
+		return nil
+	}
+
+	dbusObj := conn.Object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+	appObj := conn.Object(app.Name, app.Path)
+
+	// Pipeline app-level PID, Name, ToolkitName, Version, and Children in 1 round-trip.
+	pidCall := dbusObj.GoWithContext(ctx, "org.freedesktop.DBus.GetConnectionUnixProcessID", 0, make(chan *dbus.Call, 1), app.Name)
+	nameCall := appObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name")
+	tkNameCall := appObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceApplication, "ToolkitName")
+	tkVerCall := appObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceApplication, "Version")
+	childrenCall := appObj.GoWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
+
+	var appPID int
+	<-pidCall.Done
+	if pidCall.Err == nil {
+		var rawPID uint32
+		if pidCall.Store(&rawPID) == nil && rawPID > 0 && rawPID <= 0x7fffffff {
+			appPID = int(rawPID)
 		}
 	}
 
-	return wins, nil
+	appName := strings.TrimSpace(storeCallVariantString(nameCall))
+	toolkitName := strings.TrimSpace(storeCallVariantString(tkNameCall))
+	toolkitVer := strings.TrimSpace(storeCallVariantString(tkVerCall))
+	isGTK4 := isGTK4Toolkit(toolkitName, toolkitVer)
+
+	children, err := resolveATSPIChildrenCall(ctx, appObj, childrenCall)
+	if err != nil || len(children) == 0 {
+		return nil
+	}
+
+	type childQueries struct {
+		ref       atspiObjRef
+		roleCall  *dbus.Call
+		titleCall *dbus.Call
+		stateCall *dbus.Call
+		ext0Call  *dbus.Call
+		ext1Call  *dbus.Call
+	}
+
+	// Pipeline all top-level window child queries for this app at once.
+	queries := make([]childQueries, 0, len(children))
+	for _, child := range children {
+		if child.Name == "" || child.Path == "" || child.Path == atspiNullPath {
+			continue
+		}
+		cObj := conn.Object(child.Name, child.Path)
+		q := childQueries{
+			ref:       child,
+			roleCall:  cObj.GoWithContext(ctx, atspiIfaceAccessible+".GetRoleName", 0, make(chan *dbus.Call, 1)),
+			titleCall: cObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name"),
+			stateCall: cObj.GoWithContext(ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1)),
+			ext0Call:  cObj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordScreen),
+		}
+		if isGTK4 {
+			q.ext1Call = cObj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordWindow)
+		}
+		queries = append(queries, q)
+	}
+
+	var wins []Window
+	for _, q := range queries {
+		if ctx.Err() != nil {
+			return nil
+		}
+		role := strings.ToLower(strings.TrimSpace(storeCallString(q.roleCall)))
+		title := strings.TrimSpace(storeCallVariantString(q.titleCall))
+		if !isATSPITopLevelWindowRole(role, title) {
+			continue
+		}
+
+		<-q.stateCall.Done
+		var states []uint32
+		if q.stateCall.Err != nil || q.stateCall.Store(&states) != nil {
+			continue
+		}
+		if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
+			continue
+		}
+
+		e0, err0 := storeATSPIExtents(q.ext0Call)
+		var bounds cua.Rect
+		var winRel bool
+
+		if isGTK4 {
+			winRel = true
+			if e1, err1 := storeATSPIExtents(q.ext1Call); err1 == nil && e1.W > 0 && e1.H > 0 {
+				bounds = e1
+			} else if err0 == nil {
+				bounds = e0
+			}
+		} else {
+			if err0 != nil {
+				continue
+			}
+			bounds = e0
+			if e0.X == 0 && e0.Y == 0 && !isExplicitScreenCoordToolkit(toolkitName, toolkitVer) {
+				winRel = true
+				if bounds.W <= 0 || bounds.H <= 0 {
+					cObj := conn.Object(q.ref.Name, q.ref.Path)
+					ext1Call := cObj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordWindow)
+					if e1, err1 := storeATSPIExtents(ext1Call); err1 == nil && e1.W > 0 && e1.H > 0 {
+						bounds = e1
+					}
+				}
+			}
+		}
+
+		if bounds.W <= 0 || bounds.H <= 0 {
+			continue
+		}
+		focused := hasATSPIState(states, atspiStateBitFocused) || hasATSPIState(states, atspiStateBitActive)
+		wins = append(wins, Window{
+			ID:             formatATSPIWindowID(q.ref.Name, q.ref.Path),
+			Title:          title,
+			App:            appName,
+			Focused:        focused,
+			Bounds:         bounds,
+			PID:            appPID,
+			WindowRelative: winRel,
+		})
+	}
+	return wins
+}
+
+func isGTK4Toolkit(toolkitName, version string) bool {
+	if !strings.EqualFold(strings.TrimSpace(toolkitName), "GTK") {
+		return false
+	}
+	major := parseMajorVersion(version)
+	return major >= 4
+}
+
+func isExplicitScreenCoordToolkit(toolkitName, version string) bool {
+	tk := strings.ToLower(strings.TrimSpace(toolkitName))
+	switch tk {
+	case "atk-bridge", "gail", "qt", "chromium", "mozilla", "gecko", "vcl", "clutter":
+		return true
+	case "gtk":
+		major := parseMajorVersion(version)
+		return major > 0 && major < 4
+	default:
+		return false
+	}
+}
+
+func parseMajorVersion(ver string) int {
+	ver = strings.TrimSpace(ver)
+	end := 0
+	for end < len(ver) && ver[end] >= '0' && ver[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(ver[:end])
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func (c *atspiClient) focusWindow(ctx context.Context, id string) error {
@@ -413,6 +834,10 @@ func (c *atspiClient) focusWindow(ctx context.Context, id string) error {
 	if err := conn.Object(busName, objPath).
 		CallWithContext(ctx, atspiIfaceComponent+".GrabFocus", 0).
 		Store(&grabbed); err != nil {
+		var dbusErr dbus.Error
+		if errors.As(err, &dbusErr) && (strings.Contains(dbusErr.Name, "NotSupported") || strings.Contains(dbusErr.Name, "UnmappedGError")) {
+			return fmt.Errorf("cua/desktop: AT-SPI2 GrabFocus not supported for window %q: %w", id, err)
+		}
 		return err
 	}
 	if !grabbed {
@@ -553,84 +978,68 @@ func (c *atspiClient) waitSettle(ctx context.Context, timeout time.Duration) err
 	}
 }
 
-func (c *atspiClient) verifyNode(ctx context.Context, busName string, objPath dbus.ObjectPath) (cua.Rect, bool) {
+func (c *atspiClient) verifyNode(
+	ctx context.Context,
+	busName string,
+	objPath dbus.ObjectPath,
+	transform atspiCoordTransform,
+) (cua.Rect, bool) {
 	conn, err := c.connection(ctx)
 	if err != nil {
 		return cua.Rect{}, false
 	}
-	ref := atspiObjRef{Name: busName, Path: objPath}
-	states, err := getATSPIStates(ctx, conn, ref)
-	if err != nil {
+	obj := conn.Object(busName, objPath)
+	stateCall := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1))
+	extCall := obj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), transform.coordType)
+
+	<-stateCall.Done
+	var states []uint32
+	if stateCall.Err != nil || stateCall.Store(&states) != nil {
 		return cua.Rect{}, false
 	}
 	if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
 		return cua.Rect{}, false
 	}
-	bounds, err := getATSPIExtents(ctx, conn, ref)
+
+	bounds, err := storeATSPIExtents(extCall)
 	if err != nil || bounds.W <= 0 || bounds.H <= 0 {
 		return cua.Rect{}, false
 	}
-	return bounds, true
-}
-
-func (c *atspiClient) readNodeInfo(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) (atspiNodeInfo, error) {
-	states, err := getATSPIStates(ctx, conn, ref)
-	if err != nil {
-		return atspiNodeInfo{}, err
-	}
-	info := atspiNodeInfo{
-		States: states,
-	}
-	// Avoid further D-Bus queries on invisible subtrees.
-	if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
-		return info, nil
-	}
-
-	info.Role = getATSPIRoleName(ctx, conn, ref)
-	info.Name = getATSPIStringProp(ctx, conn, ref, atspiIfaceAccessible, "Name")
-	// Unnamed layout containers are pruned during traversal; skip Component/Value queries on them.
-	if isATSPIContainerRole(info.Role) && strings.TrimSpace(info.Name) == "" {
-		return info, nil
-	}
-	ifaces := getATSPIInterfaces(ctx, conn, ref)
-	if atspiSupportsInterface(ifaces, atspiIfaceComponent) {
-		if bounds, err := getATSPIExtents(ctx, conn, ref); err == nil {
-			info.Bounds = bounds
-		}
-	}
-	info.Value = getATSPIValue(ctx, conn, ref, info.Role, ifaces)
-	return info, nil
+	return transform.apply(bounds), true
 }
 
 func atspiSupportsInterface(ifaces []string, want string) bool {
 	return len(ifaces) == 0 || slices.Contains(ifaces, want)
 }
 
-func getATSPIInterfaces(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) []string {
-	var ifaces []string
-	if err := conn.Object(ref.Name, ref.Path).
-		CallWithContext(ctx, atspiIfaceAccessible+".GetInterfaces", 0).
-		Store(&ifaces); err != nil {
-		return nil
-	}
-	return ifaces
-}
-
 func getATSPIChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) ([]atspiObjRef, error) {
 	obj := conn.Object(ref.Name, ref.Path)
-	var children []atspiObjRef
-	if err := obj.CallWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0).Store(&children); err == nil {
-		valid := children[:0]
-		for _, ch := range children {
-			if ch.Name != "" && ch.Path != "" && ch.Path != atspiNullPath {
-				valid = append(valid, ch)
+	call := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
+	return resolveATSPIChildrenCall(ctx, obj, call)
+}
+
+func resolveATSPIChildrenCall(ctx context.Context, obj dbus.BusObject, call *dbus.Call) ([]atspiObjRef, error) {
+	if call != nil {
+		<-call.Done
+		if call.Err == nil {
+			var children []atspiObjRef
+			if err := call.Store(&children); err == nil {
+				valid := children[:0]
+				for _, ch := range children {
+					if ch.Name != "" && ch.Path != "" && ch.Path != atspiNullPath {
+						valid = append(valid, ch)
+					}
+				}
+				if len(valid) > 0 || len(children) == 0 {
+					return valid, nil
+				}
 			}
 		}
-		if len(valid) > 0 || len(children) == 0 {
-			return valid, nil
-		}
 	}
+	return getATSPIChildrenFallback(ctx, obj)
+}
 
+func getATSPIChildrenFallback(ctx context.Context, obj dbus.BusObject) ([]atspiObjRef, error) {
 	var countVar dbus.Variant
 	if err := obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, atspiIfaceAccessible, "ChildCount").Store(&countVar); err != nil {
 		return nil, err
@@ -640,43 +1049,65 @@ func getATSPIChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) ([]
 		return nil, nil
 	}
 
-	out := make([]atspiObjRef, 0, min(int(count), maxATSPINodes))
-	for i := range count {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var child atspiObjRef
-		if err := obj.CallWithContext(ctx, atspiIfaceAccessible+".GetChildAtIndex", 0, i).Store(&child); err != nil {
+	limit := min(int(count), maxATSPINodes)
+	calls := make([]*dbus.Call, limit)
+	for i := range limit {
+		calls[i] = obj.GoWithContext(ctx, atspiIfaceAccessible+".GetChildAtIndex", 0, make(chan *dbus.Call, 1), int32(i))
+	}
+
+	out := make([]atspiObjRef, 0, limit)
+	for _, c := range calls {
+		<-c.Done
+		if c.Err != nil {
 			continue
 		}
-		out = append(out, child)
+		var child atspiObjRef
+		if err := c.Store(&child); err == nil && child.Name != "" && child.Path != "" && child.Path != atspiNullPath {
+			out = append(out, child)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-func getATSPIStates(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) ([]uint32, error) {
-	var states []uint32
-	if err := conn.Object(ref.Name, ref.Path).
-		CallWithContext(ctx, atspiIfaceAccessible+".GetState", 0).
-		Store(&states); err != nil {
-		return nil, err
-	}
-	return states, nil
-}
-
-func getATSPIRoleName(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) string {
-	var role string
-	if err := conn.Object(ref.Name, ref.Path).
-		CallWithContext(ctx, atspiIfaceAccessible+".GetRoleName", 0).
-		Store(&role); err != nil {
+func storeCallString(call *dbus.Call) string {
+	if call == nil {
 		return ""
 	}
-	return role
+	<-call.Done
+	if call.Err != nil {
+		return ""
+	}
+	var s string
+	if call.Store(&s) != nil {
+		return ""
+	}
+	return s
 }
 
-func getATSPIExtents(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) (cua.Rect, error) {
-	call := conn.Object(ref.Name, ref.Path).
-		CallWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, uint32(0))
+func storeCallVariantString(call *dbus.Call) string {
+	if call == nil {
+		return ""
+	}
+	<-call.Done
+	if call.Err != nil {
+		return ""
+	}
+	var v dbus.Variant
+	if call.Store(&v) != nil {
+		return ""
+	}
+	s, _ := v.Value().(string)
+	return s
+}
+
+func storeATSPIExtents(call *dbus.Call) (cua.Rect, error) {
+	if call == nil {
+		return cua.Rect{}, errors.New("nil extents call")
+	}
+	<-call.Done
 	if call.Err != nil {
 		return cua.Rect{}, call.Err
 	}
@@ -692,40 +1123,6 @@ func getATSPIExtents(ctx context.Context, conn *dbus.Conn, ref atspiObjRef) (cua
 		return cua.Rect{}, err
 	}
 	return cua.Rect{X: int(ext.X), Y: int(ext.Y), W: int(ext.W), H: int(ext.H)}, nil
-}
-
-func getATSPIStringProp(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, iface, prop string) string {
-	var v dbus.Variant
-	if err := conn.Object(ref.Name, ref.Path).
-		CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, iface, prop).
-		Store(&v); err != nil {
-		return ""
-	}
-	s, _ := v.Value().(string)
-	return s
-}
-
-func getATSPIValue(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, rawRole string, ifaces []string) string {
-	role := strings.ToLower(strings.TrimSpace(rawRole))
-	if isATSPITextRole(role) && atspiSupportsInterface(ifaces, atspiIfaceText) {
-		var text string
-		if err := conn.Object(ref.Name, ref.Path).
-			CallWithContext(ctx, atspiIfaceText+".GetText", 0, int32(0), int32(512)).
-			Store(&text); err == nil && text != "" {
-			return text
-		}
-	}
-	if isATSPIValueRole(role) && atspiSupportsInterface(ifaces, atspiIfaceValue) {
-		var v dbus.Variant
-		if err := conn.Object(ref.Name, ref.Path).
-			CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, atspiIfaceValue, "CurrentValue").
-			Store(&v); err == nil {
-			if f, ok := variantToFloat64(v); ok {
-				return strconv.FormatFloat(f, 'f', -1, 64)
-			}
-		}
-	}
-	return ""
 }
 
 func pruneATSPINode(n atspiNodeInfo) (elem rawElement, keep bool, traverseChildren bool) {
@@ -797,6 +1194,7 @@ func isATSPIContainerRole(rawRole string) bool {
 		"layered pane",
 		"grouping",
 		"section",
+		"generic",
 		"unknown",
 		"redundant object":
 		return true
@@ -819,7 +1217,17 @@ func isATSPITopLevelWindowRole(role, title string) bool {
 
 func isATSPITextRole(role string) bool {
 	switch role {
-	case "text", "entry", "password text", "spin button", "combo box", "autocomplete", "terminal", "document web", "document frame":
+	case "text",
+		"entry",
+		"password text",
+		"document text",
+		"paragraph",
+		"spin button",
+		"combo box",
+		"autocomplete",
+		"terminal",
+		"document web",
+		"document frame":
 		return true
 	default:
 		return false
@@ -846,7 +1254,7 @@ func normalizeATSPIRole(rawRole string) string {
 		return "checkbox"
 	case "radio button":
 		return "radio"
-	case "text", "entry", "password text":
+	case "text", "entry", "password text", "document text":
 		return "textbox"
 	case "combo box":
 		return "combobox"

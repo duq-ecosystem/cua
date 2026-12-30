@@ -95,6 +95,28 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 	}
 	snapRefs := ts.snapshots[snapID]
 
+	var (
+		batchTracker     *settleTracker
+		stopBatchTracker context.CancelFunc
+	)
+	if stepsContainWaitSettle(steps) {
+		setupCtx, setupCancel := deriveOpContext(ts.ctx, ctx)
+		_ = enableSettleDomains(setupCtx)
+		setupCancel()
+
+		listenCtx, listenCancel := deriveOpContext(ts.ctx, ctx)
+		t := newSettleTracker()
+		if err := chromedp.Listen(listenCtx, t.onEvent); err == nil {
+			batchTracker = t
+			stopBatchTracker = listenCancel
+		} else {
+			listenCancel()
+		}
+	}
+	if stopBatchTracker != nil {
+		defer stopBatchTracker()
+	}
+
 	var evalOut string
 	for i, step := range steps {
 		if hooks.ShouldInterrupt != nil {
@@ -119,7 +141,7 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 			hooks.OnStep(i, step, target.boundsPtr())
 		}
 
-		stepEval, interrupted, reason, err := runActionStep(opCtx, step, target, hooks.ShouldInterrupt)
+		stepEval, interrupted, reason, err := runActionStep(opCtx, step, target, batchTracker, hooks.ShouldInterrupt)
 		releaseRemoteObject(opCtx, target.objectID)
 		cancel()
 		if interrupted {
@@ -184,14 +206,24 @@ func (e *Engine) interruptedActResultLocked(
 	}, nil
 }
 
+func stepsContainWaitSettle(steps []Action) bool {
+	for _, s := range steps {
+		if s.Kind == ActWaitSettle {
+			return true
+		}
+	}
+	return false
+}
+
 func runActionStep(
 	opCtx context.Context,
 	step Action,
 	target resolvedTarget,
+	tracker *settleTracker,
 	shouldInterrupt func() (string, bool),
 ) (evalOut string, interrupted bool, reason string, err error) {
 	if (step.Kind != ActWaitSettle && step.Kind != ActWait) || shouldInterrupt == nil {
-		out, execErr := executeActionStep(opCtx, step, target)
+		out, execErr := executeActionStep(opCtx, step, target, tracker)
 		return out, false, "", execErr
 	}
 
@@ -222,7 +254,7 @@ func runActionStep(
 		}
 	}()
 
-	out, execErr := executeActionStep(stepCtx, step, target)
+	out, execErr := executeActionStep(stepCtx, step, target, tracker)
 	pollCancel()
 	<-pollDone
 	stepCancel()
@@ -333,7 +365,7 @@ func remoteBoolTrue(res runtime.CallFunctionOnResult) bool {
 	return strings.TrimSpace(string(res.Result.Value)) == "true"
 }
 
-func executeActionStep(opCtx context.Context, step Action, target resolvedTarget) (string, error) {
+func executeActionStep(opCtx context.Context, step Action, target resolvedTarget, tracker *settleTracker) (string, error) {
 	switch step.Kind {
 	case ActClick:
 		cx, cy := target.center(step)
@@ -377,7 +409,7 @@ func executeActionStep(opCtx context.Context, step Action, target resolvedTarget
 	case ActionKind(cua.ActWait):
 		return "", waitFixedDuration(opCtx, step.TimeoutMs)
 	case ActWaitSettle:
-		return "", waitSettle(opCtx, step.TimeoutMs)
+		return "", waitSettle(opCtx, step.TimeoutMs, tracker)
 	default:
 		return "", fmt.Errorf("browser: unsupported action kind %q", step.Kind)
 	}
@@ -456,6 +488,90 @@ func resolveTargetObjectID(opCtx context.Context, target resolvedTarget) (runtim
 	return res.Result.ObjectID, nil
 }
 
+const editableTargetHelpersJS = `
+  const nonTextInputTypes = {
+    hidden: true,
+    checkbox: true,
+    radio: true,
+    button: true,
+    submit: true,
+    reset: true,
+    image: true,
+    file: true
+  };
+  const editableDescendantSelector = [
+    'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]):not([type="file"]):not([disabled])',
+    'textarea:not([disabled])',
+    '[contenteditable="true"]',
+    '[contenteditable=""]',
+    '[contenteditable="plaintext-only"]',
+    '[contenteditable]'
+  ].join(', ');
+  const isElementVisible = function(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const w = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+    const style = w.getComputedStyle(node);
+    return style.display !== "none" && style.visibility !== "hidden";
+  };
+  const isDirectlyEditable = function(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.isContentEditable) return true;
+    if (node.tagName === "TEXTAREA") return !node.disabled;
+    if (node.tagName === "INPUT") {
+      const t = (node.getAttribute("type") || node.type || "text").toLowerCase();
+      return !node.disabled && !nonTextInputTypes[t];
+    }
+    return false;
+  };
+  const collectEditableCandidates = function(root, out) {
+    if (!root) return;
+    if (root.shadowRoot) {
+      collectEditableCandidates(root.shadowRoot, out);
+    }
+    if (typeof root.querySelectorAll === "function") {
+      const matches = root.querySelectorAll(editableDescendantSelector);
+      for (let i = 0; i < matches.length; i++) {
+        if (isDirectlyEditable(matches[i])) {
+          out.push(matches[i]);
+        }
+      }
+      const all = root.querySelectorAll("*");
+      for (let i = 0; i < all.length; i++) {
+        if (all[i].shadowRoot) {
+          collectEditableCandidates(all[i].shadowRoot, out);
+        }
+      }
+    }
+  };
+  const findEditableDescendant = function(root) {
+    if (!root) return null;
+    if (root.tagName === "LABEL" && root.control && isDirectlyEditable(root.control)) {
+      return root.control;
+    }
+    const candidates = [];
+    collectEditableCandidates(root, candidates);
+    for (let i = 0; i < candidates.length; i++) {
+      if (isElementVisible(candidates[i])) {
+        return candidates[i];
+      }
+    }
+    return candidates.length > 0 ? candidates[0] : null;
+  };
+  const findCustomValueSetter = function(node) {
+    if (!node || typeof node.tagName !== "string" || !node.tagName.includes("-")) {
+      return null;
+    }
+    let proto = Object.getPrototypeOf(node);
+    while (proto && proto !== HTMLElement.prototype && proto !== Element.prototype && proto !== Object.prototype) {
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && typeof desc.set === "function") {
+        return desc.set;
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return null;
+  };`
+
 func fillElement(opCtx context.Context, target resolvedTarget, value string) error {
 	objID, err := resolveTargetObjectID(opCtx, target)
 	if err != nil {
@@ -464,30 +580,132 @@ func fillElement(opCtx context.Context, target resolvedTarget, value string) err
 	if !target.hasRef {
 		defer releaseRemoteObject(opCtx, objID)
 	}
-	const fillJS = `function(val) {
+	const fillJS = "function(val) {" + editableTargetHelpersJS + `
   const el = this;
-  if (!el || el === document.body && !el.isContentEditable) {
+  if (!el || ((el === document.body || el === document.documentElement) && !el.isContentEditable)) {
     throw new Error("no fillable target element");
   }
-  if (typeof el.focus === "function") el.focus();
-  if (el.isContentEditable) {
-    el.textContent = val;
+  let targetEl = null;
+  let customSetter = null;
+  if (isDirectlyEditable(el)) {
+    targetEl = el;
+  } else {
+    targetEl = findEditableDescendant(el);
+    if (!targetEl) {
+      customSetter = findCustomValueSetter(el);
+      if (customSetter) {
+        targetEl = el;
+      }
+    }
+  }
+  if (!targetEl) {
+    throw new Error("target element is not editable");
+  }
+
+  const doc = targetEl.ownerDocument || document;
+  const win = doc.defaultView || window;
+  if (typeof targetEl.focus === "function") {
+    targetEl.focus();
+  }
+
+  if (targetEl.isContentEditable) {
+    const prevText = targetEl.textContent || "";
+    const prevHTML = targetEl.innerHTML;
+    const sel = win.getSelection ? win.getSelection() : null;
+    const selectAllContents = function() {
+      const range = doc.createRange();
+      range.selectNodeContents(targetEl);
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+        if (targetEl.getRootNode && targetEl.getRootNode() !== doc && typeof sel.setBaseAndExtent === "function") {
+          sel.setBaseAndExtent(targetEl, 0, targetEl, targetEl.childNodes.length);
+        }
+      }
+      return range;
+    };
+
+    selectAllContents();
+
+    if (val === "") {
+      const notCanceled = targetEl.dispatchEvent(new win.InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: "deleteContentBackward",
+        data: null
+      }));
+      if (notCanceled) {
+        doc.execCommand("delete", false, null);
+        if ((targetEl.textContent || "") !== "") {
+          const range = selectAllContents();
+          range.deleteContents();
+          targetEl.dispatchEvent(new win.InputEvent("input", {
+            bubbles: true,
+            composed: true,
+            inputType: "deleteContentBackward",
+            data: null
+          }));
+        }
+      }
+    } else {
+      const notCanceled = targetEl.dispatchEvent(new win.InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: "insertText",
+        data: val
+      }));
+      if (notCanceled) {
+        const ok = doc.execCommand("insertText", false, val);
+        const unchanged = prevText !== val && (targetEl.textContent || "") === prevText && targetEl.innerHTML === prevHTML;
+        if (!ok || unchanged) {
+          const range = selectAllContents();
+          range.deleteContents();
+          const tn = doc.createTextNode(val);
+          range.insertNode(tn);
+          range.setStartAfter(tn);
+          range.collapse(true);
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          targetEl.dispatchEvent(new win.InputEvent("input", {
+            bubbles: true,
+            composed: true,
+            inputType: "insertText",
+            data: val
+          }));
+        }
+      }
+    }
+    targetEl.dispatchEvent(new win.Event("change", { bubbles: true }));
+    return;
+  }
+
+  if (customSetter) {
+    customSetter.call(targetEl, val);
   } else {
     let proto = null;
-    if (el.tagName === "TEXTAREA") {
-      proto = window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
-    } else if (el.tagName === "INPUT") {
-      proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+    if (targetEl.tagName === "TEXTAREA") {
+      proto = win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype;
+    } else if (targetEl.tagName === "INPUT") {
+      proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
     }
     const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
     if (desc && typeof desc.set === "function") {
-      desc.set.call(el, val);
+      desc.set.call(targetEl, val);
     } else {
-      el.value = val;
+      targetEl.value = val;
     }
   }
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
+  targetEl.dispatchEvent(new win.InputEvent("input", {
+    bubbles: true,
+    composed: true,
+    inputType: "insertText",
+    data: val
+  }));
+  targetEl.dispatchEvent(new win.Event("change", { bubbles: true }));
 }`
 	res, err := chromedp.Call(opCtx, runtime.CallFunctionOn, runtime.CallFunctionOnParams{
 		ObjectID:            objID,
@@ -516,19 +734,65 @@ func selectOption(opCtx context.Context, target resolvedTarget, want string) err
 	}
 	const selectJS = `function(want) {
   const el = this;
-  if (!el || el.tagName !== "SELECT") {
+  if (!el || el === document.body || el === document.documentElement) {
     throw new Error("target element is not a <select>");
   }
-  const opts = Array.from(el.options || []);
+  const collectSelects = function(root, out) {
+    if (!root) return;
+    if (root.shadowRoot) {
+      collectSelects(root.shadowRoot, out);
+    }
+    if (typeof root.querySelectorAll === "function") {
+      const direct = root.querySelectorAll("select");
+      for (let i = 0; i < direct.length; i++) {
+        out.push(direct[i]);
+      }
+      const all = root.querySelectorAll("*");
+      for (let i = 0; i < all.length; i++) {
+        if (all[i].shadowRoot) {
+          collectSelects(all[i].shadowRoot, out);
+        }
+      }
+    }
+  };
+  let selectEl = null;
+  if (el.tagName === "SELECT") {
+    selectEl = el;
+  } else if (el.tagName === "LABEL" && el.control && el.control.tagName === "SELECT") {
+    selectEl = el.control;
+  } else {
+    const inner = [];
+    collectSelects(el, inner);
+    if (inner.length === 1) {
+      selectEl = inner[0];
+    }
+  }
+  if (!selectEl || selectEl.tagName !== "SELECT") {
+    throw new Error("target element is not a <select>");
+  }
+  const opts = Array.from(selectEl.options || []);
   const match = opts.find(function(o) {
     return o.value === want || o.label === want || (o.textContent || "").trim() === want;
   });
   if (!match) {
     throw new Error("option not found: " + want);
   }
+  const doc = selectEl.ownerDocument || document;
+  const win = doc.defaultView || window;
+  if (typeof selectEl.focus === "function") {
+    selectEl.focus();
+  }
   match.selected = true;
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
+  const proto = win.HTMLSelectElement && win.HTMLSelectElement.prototype;
+  const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+  if (desc && typeof desc.set === "function") {
+    desc.set.call(selectEl, match.value);
+  }
+  if (!match.selected) {
+    match.selected = true;
+  }
+  selectEl.dispatchEvent(new win.Event("input", { bubbles: true, composed: true }));
+  selectEl.dispatchEvent(new win.Event("change", { bubbles: true }));
   return match.value;
 }`
 	res, err := chromedp.Call(opCtx, runtime.CallFunctionOn, runtime.CallFunctionOnParams{

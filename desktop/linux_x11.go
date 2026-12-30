@@ -110,6 +110,8 @@ type linuxX11Backend struct {
 	atomNetClientListStacking    xproto.Atom
 	atomNetActiveWindow          xproto.Atom
 	atomNetWMName                xproto.Atom
+	atomNetWMPID                 xproto.Atom
+	atomGTKFrameExtents          xproto.Atom
 	atomUTF8String               xproto.Atom
 	atomWMName                   xproto.Atom
 	atomWMClass                  xproto.Atom
@@ -178,6 +180,8 @@ func initX11BackendConn(conn *xgb.Conn) (*linuxX11Backend, error) {
 		{"_NET_CLIENT_LIST_STACKING", &b.atomNetClientListStacking},
 		{"_NET_ACTIVE_WINDOW", &b.atomNetActiveWindow},
 		{"_NET_WM_NAME", &b.atomNetWMName},
+		{"_NET_WM_PID", &b.atomNetWMPID},
+		{"_GTK_FRAME_EXTENTS", &b.atomGTKFrameExtents},
 		{"UTF8_STRING", &b.atomUTF8String},
 		{"WM_NAME", &b.atomWMName},
 		{"WM_CLASS", &b.atomWMClass},
@@ -325,16 +329,18 @@ func (b *linuxX11Backend) Windows(ctx context.Context) ([]Window, error) {
 		if !filter.shouldIncludeWindow(attrs.MapState, attrs.Class, winTypes, winStates, isFocused) {
 			continue
 		}
-		bounds, ok := b.windowBounds(win)
+		bounds, rawBounds, ok := b.windowGeometry(win)
 		if !ok || bounds.W <= 0 || bounds.H <= 0 {
 			continue
 		}
 		wins = append(wins, Window{
-			ID:      fmt.Sprintf("0x%x", uint32(win)),
-			Title:   b.windowTitle(win),
-			App:     b.windowClass(win),
-			Focused: isFocused,
-			Bounds:  bounds,
+			ID:        fmt.Sprintf("0x%x", uint32(win)),
+			Title:     b.windowTitle(win),
+			App:       b.windowClass(win),
+			Focused:   isFocused,
+			Bounds:    bounds,
+			RawBounds: rawBounds,
+			PID:       b.windowPID(win),
 		})
 	}
 	return wins, nil
@@ -378,10 +384,46 @@ func (b *linuxX11Backend) WindowLayers(ctx context.Context) (visibleTopToBottom,
 			if seen[win] {
 				continue
 			}
+			seen[win] = true
 			w, included, valid := b.classifyLayerWindow(win, activeWin, focusedSet, filter)
 			if valid && !included {
 				excluded = append(excluded, w)
 			}
+		}
+	}
+
+	// Withdrawn windows (such as Electron apps closed to system tray) are removed from
+	// _NET_CLIENT_LIST by EWMH window managers while remaining unmapped children of root.
+	if tree, tErr := xproto.QueryTree(b.conn, b.screen.Root).Reply(); tErr == nil && len(tree.Children) > 0 {
+		var unmappedCandidates []xproto.Window
+		var attrCookies []xproto.GetWindowAttributesCookie
+		for _, win := range tree.Children {
+			if win == 0 || seen[win] {
+				continue
+			}
+			seen[win] = true
+			unmappedCandidates = append(unmappedCandidates, win)
+			attrCookies = append(attrCookies, xproto.GetWindowAttributes(b.conn, win))
+		}
+		for i, cookie := range attrCookies {
+			attrs, aErr := cookie.Reply()
+			if aErr != nil || attrs.MapState == xproto.MapStateViewable || attrs.Class == xproto.WindowClassInputOnly {
+				continue
+			}
+			win := unmappedCandidates[i]
+			title := b.windowTitle(win)
+			if title == "" {
+				continue
+			}
+			bounds, rawBounds, _ := b.windowGeometry(win)
+			excluded = append(excluded, Window{
+				ID:        fmt.Sprintf("0x%x", uint32(win)),
+				Title:     title,
+				App:       b.windowClass(win),
+				Bounds:    bounds,
+				RawBounds: rawBounds,
+				PID:       b.windowPID(win),
+			})
 		}
 	}
 
@@ -409,15 +451,17 @@ func (b *linuxX11Backend) classifyLayerWindow(
 	isFocused := win == activeWin || focusedSet[win]
 	winTypes := b.getAtomList(win, b.atomNetWMWindowType)
 	winStates := b.getAtomList(win, b.atomNetWMState)
-	bounds, hasBounds := b.windowBounds(win)
+	bounds, rawBounds, hasBounds := b.windowGeometry(win)
 	title := b.windowTitle(win)
 	app := b.windowClass(win)
 	w = Window{
-		ID:      fmt.Sprintf("0x%x", uint32(win)),
-		Title:   title,
-		App:     app,
-		Focused: isFocused,
-		Bounds:  bounds,
+		ID:        fmt.Sprintf("0x%x", uint32(win)),
+		Title:     title,
+		App:       app,
+		Focused:   isFocused,
+		Bounds:    bounds,
+		RawBounds: rawBounds,
+		PID:       b.windowPID(win),
 	}
 	if filter.shouldIncludeWindow(attrs.MapState, attrs.Class, winTypes, winStates, isFocused) && hasBounds && bounds.W > 0 && bounds.H > 0 {
 		return w, true, true
@@ -552,20 +596,81 @@ func (b *linuxX11Backend) clientList() ([]xproto.Window, error) {
 }
 
 func (b *linuxX11Backend) windowBounds(win xproto.Window) (cua.Rect, bool) {
+	bounds, _, ok := b.windowGeometry(win)
+	return bounds, ok
+}
+
+func (b *linuxX11Backend) windowGeometry(win xproto.Window) (bounds, rawBounds cua.Rect, ok bool) {
 	geom, err := xproto.GetGeometry(b.conn, xproto.Drawable(win)).Reply()
 	if err != nil {
-		return cua.Rect{}, false
+		return cua.Rect{}, cua.Rect{}, false
 	}
 	tc, err := xproto.TranslateCoordinates(b.conn, win, b.screen.Root, 0, 0).Reply()
 	if err != nil {
-		return cua.Rect{}, false
+		return cua.Rect{}, cua.Rect{}, false
 	}
-	return cua.Rect{
+	rawBounds = cua.Rect{
 		X: int(tc.DstX),
 		Y: int(tc.DstY),
 		W: int(geom.Width),
 		H: int(geom.Height),
-	}, true
+	}
+	bounds = rawBounds
+	if b.atomGTKFrameExtents != 0 {
+		if data, hasExt := b.getProperty(win, b.atomGTKFrameExtents, xproto.AtomCardinal); hasExt {
+			if l, r, t, btm, parsed := parseGTKFrameExtents(data); parsed {
+				bounds = applyGTKFrameExtents(rawBounds, l, r, t, btm)
+			}
+		}
+	}
+	return bounds, rawBounds, true
+}
+
+func parseGTKFrameExtents(data []byte) (left, right, top, bottom int, ok bool) {
+	if len(data) < 16 {
+		return 0, 0, 0, 0, false
+	}
+	l := int(int32(binary.LittleEndian.Uint32(data[0:4])))
+	r := int(int32(binary.LittleEndian.Uint32(data[4:8])))
+	t := int(int32(binary.LittleEndian.Uint32(data[8:12])))
+	btm := int(int32(binary.LittleEndian.Uint32(data[12:16])))
+	if l < 0 || r < 0 || t < 0 || btm < 0 {
+		return 0, 0, 0, 0, false
+	}
+	return l, r, t, btm, true
+}
+
+func applyGTKFrameExtents(raw cua.Rect, left, right, top, bottom int) cua.Rect {
+	if raw.W <= 0 || raw.H <= 0 {
+		return raw
+	}
+	if left < 0 || right < 0 || top < 0 || bottom < 0 {
+		return raw
+	}
+	if left+right >= raw.W || top+bottom >= raw.H {
+		return raw
+	}
+	return cua.Rect{
+		X: raw.X + left,
+		Y: raw.Y + top,
+		W: raw.W - left - right,
+		H: raw.H - top - bottom,
+	}
+}
+
+func (b *linuxX11Backend) windowPID(win xproto.Window) int {
+	if b.atomNetWMPID == 0 {
+		return 0
+	}
+	data, ok := b.getProperty(win, b.atomNetWMPID, xproto.AtomCardinal)
+	if !ok || len(data) < 4 {
+		return 0
+	}
+	pid := binary.LittleEndian.Uint32(data[:4])
+	if pid == 0 || pid > 0x7fffffff {
+		return 0
+	}
+	return int(pid)
 }
 
 func (b *linuxX11Backend) windowTitle(win xproto.Window) string {

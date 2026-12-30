@@ -1024,3 +1024,540 @@ func TestManagedTabsDoesNotAutoLaunchBeforeOpenOrAfterLastClose(t *testing.T) {
 		t.Fatal("expected headless or root (euid=0) sessions to pass --no-sandbox")
 	}
 }
+
+func TestActSPAComboboxContentEditableAndControlledSelect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head><title>SPA Controls Hardening</title></head>
+<body style="margin:0;padding:16px;font-family:sans-serif">
+  <div style="display:flex;flex-direction:column;gap:12px;max-width:520px">
+    <!-- (a) ARIA combobox wrapper without tabindex wrapping non-text input + controlled text input -->
+    <div id="query-combo" role="combobox" aria-expanded="false" aria-haspopup="listbox" aria-label="Search Issues"
+         style="display:flex;align-items:center;border:1px solid #888;padding:4px;min-height:28px">
+      <span aria-hidden="true" id="tokens-preview">is:issue </span>
+      <input type="button" value="clear" aria-hidden="true" />
+      <input id="inner-query-input" type="text" value="is:issue " style="flex:1;border:0" />
+    </div>
+
+    <!-- Open ShadowRoot combobox wrapper -->
+    <x-shadow-combo id="shadow-combo" role="combobox" aria-expanded="false" aria-label="Shadow Query"
+                    style="display:block;border:1px solid #888;padding:4px;min-height:28px"></x-shadow-combo>
+
+    <!-- Non-editable interactive chip to verify ActFill rejects non-editable elements -->
+    <div id="non-editable-chip" role="button" tabindex="0" aria-label="Static Filter Chip"
+         style="display:inline-block;padding:4px 8px;border:1px solid #444">is:public</div>
+
+    <!-- (b1) Rich contenteditable listening strictly to InputEvent.inputType -->
+    <div id="ce-strict" contenteditable="true" role="textbox" aria-label="Strict Rich Editor"
+         style="min-height:32px;border:1px solid #888;padding:4px"><span class="seed">initial draft</span></div>
+
+    <!-- (b2) Lexical/Slate-style contenteditable intercepting beforeinput with preventDefault -->
+    <div id="ce-lexical" contenteditable="true" role="textbox" aria-label="Lexical Rich Editor"
+         style="min-height:32px;border:1px solid #888;padding:4px"><p id="lex-fiber" data-fiber="1"><span data-lexical-text="true">seed text</span></p></div>
+
+    <!-- (c1) React-style _valueTracker controlled <select> -->
+    <select id="controlled-select" aria-label="Priority Level">
+      <option value="p3" selected>Priority Low</option>
+      <option value="p2">Priority Medium</option>
+      <option value="p1">Priority High</option>
+    </select>
+
+    <!-- (c2) Wrapper element around a single controlled <select> -->
+    <div id="wrapped-select-box" role="group" tabindex="0" aria-label="Wrapped Assignee Select"
+         style="padding:4px;border:1px solid #888">
+      <select id="inner-controlled-select" aria-label="Assignee Inner">
+        <option value="none" selected>Unassigned</option>
+        <option value="alice">Alice</option>
+        <option value="bob">Bob</option>
+      </select>
+    </div>
+  </div>
+
+  <script>
+    function attachReactValueTracker(el, proto, initialVal, onStateChange) {
+      var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      var tracked = String(initialVal);
+      Object.defineProperty(el, 'value', {
+        configurable: true,
+        get: function() { return desc.get.call(this); },
+        set: function(v) {
+          tracked = String(v);
+          desc.set.call(this, v);
+        }
+      });
+      var handler = function(ev) {
+        var cur = String(desc.get.call(el));
+        if (cur === tracked) {
+          return;
+        }
+        tracked = cur;
+        onStateChange(cur, ev);
+      };
+      el.addEventListener('input', handler);
+      el.addEventListener('change', handler);
+    }
+
+    window.__spa = {
+      comboState: 'is:issue ',
+      comboLastInputType: '',
+      comboLastData: null,
+      comboIsInputEvent: false,
+      comboChanges: 0,
+      comboSubmissions: [],
+      shadowState: '',
+      shadowSubmissions: [],
+      ceStrictState: 'initial draft',
+      ceStrictBeforeInputs: [],
+      ceStrictChanges: 0,
+      lexicalState: 'seed text',
+      lexicalFiberIntact: true,
+      priorityState: 'p3',
+      assigneeState: 'none'
+    };
+
+    var innerInp = document.getElementById('inner-query-input');
+    attachReactValueTracker(innerInp, HTMLInputElement.prototype, innerInp.value, function(nextVal, ev) {
+      window.__spa.comboState = nextVal;
+      if (ev.type === 'input') {
+        window.__spa.comboIsInputEvent = (ev instanceof InputEvent);
+        window.__spa.comboLastInputType = ev.inputType || '';
+        window.__spa.comboLastData = ev.data;
+      }
+      document.getElementById('tokens-preview').textContent = nextVal;
+    });
+    innerInp.addEventListener('change', function() { window.__spa.comboChanges++; });
+    innerInp.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        window.__spa.comboSubmissions.push(window.__spa.comboState);
+      }
+    });
+
+    customElements.define('x-shadow-combo', class extends HTMLElement {
+      connectedCallback() {
+        var root = this.attachShadow({ mode: 'open' });
+        var inp = document.createElement('input');
+        inp.type = 'search';
+        inp.style.width = '100%';
+        inp.addEventListener('input', function(e) {
+          if (e instanceof InputEvent) {
+            window.__spa.shadowState = inp.value;
+          }
+        });
+        inp.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter') {
+            window.__spa.shadowSubmissions.push(window.__spa.shadowState);
+          }
+        });
+        root.appendChild(inp);
+      }
+    });
+
+    // Strict contenteditable: ONLY updates state when real InputEvent fires with expected inputType.
+    var ceStrict = document.getElementById('ce-strict');
+    ceStrict.addEventListener('beforeinput', function(e) {
+      window.__spa.ceStrictBeforeInputs.push(e.inputType + ':' + String(e.data));
+    });
+    ceStrict.addEventListener('input', function(e) {
+      if (!(e instanceof InputEvent)) return;
+      if (e.inputType === 'insertText' || e.inputType.indexOf('delete') === 0) {
+        window.__spa.ceStrictState = ceStrict.textContent;
+      }
+    });
+    ceStrict.addEventListener('change', function() { window.__spa.ceStrictChanges++; });
+
+    // Lexical-style contenteditable: cancels beforeinput and reconciles its own fiber DOM.
+    var ceLex = document.getElementById('ce-lexical');
+    var lexFiber = document.getElementById('lex-fiber');
+    ceLex.addEventListener('beforeinput', function(e) {
+      e.preventDefault();
+      var sel = window.getSelection();
+      var fullSelected = sel && sel.rangeCount > 0 && sel.toString() === window.__spa.lexicalState;
+      if (e.inputType === 'insertText') {
+        window.__spa.lexicalState = fullSelected ? (e.data || '') : (window.__spa.lexicalState + (e.data || ''));
+      } else if (e.inputType && e.inputType.indexOf('delete') === 0) {
+        window.__spa.lexicalState = fullSelected ? '' : window.__spa.lexicalState.slice(0, -1);
+      }
+      var span = lexFiber.querySelector('[data-lexical-text="true"]');
+      if (span) {
+        span.textContent = window.__spa.lexicalState;
+      }
+      window.__spa.lexicalFiberIntact = (lexFiber.parentNode === ceLex && !!span);
+    });
+
+    // Controlled <select> elements with React _valueTracker.
+    var prioSel = document.getElementById('controlled-select');
+    attachReactValueTracker(prioSel, HTMLSelectElement.prototype, 'p3', function(nextVal) {
+      window.__spa.priorityState = nextVal;
+    });
+
+    var assigneeSel = document.getElementById('inner-controlled-select');
+    attachReactValueTracker(assigneeSel, HTMLSelectElement.prototype, 'none', function(nextVal) {
+      window.__spa.assigneeState = nextVal;
+    });
+  </script>
+</body>
+</html>`))
+	}))
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tab, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("OpenTab: %v", err)
+	}
+	snap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab.ID})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	comboRef := findRefByRoleAndName(t, snap.Elements, "combobox", "Search Issues")
+	shadowComboRef := findRefByRoleAndName(t, snap.Elements, "combobox", "Shadow Query")
+	chipRef := findRefByRoleAndName(t, snap.Elements, "button", "Static Filter Chip")
+	ceStrictRef := findRefByRoleAndName(t, snap.Elements, "textbox", "Strict Rich Editor")
+	ceLexRef := findRefByRoleAndName(t, snap.Elements, "textbox", "Lexical Rich Editor")
+	prioSelectRef := findRefByRoleAndName(t, snap.Elements, "combobox", "Priority Level")
+	wrappedSelectRef := findRefByRoleAndName(t, snap.Elements, "group", "Wrapped Assignee Select")
+
+	// 1. Verify ActFill on a non-editable element fails loudly instead of silently setting div.value.
+	if _, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActFill, Ref: chipRef, Text: "invalid"},
+	}, false, Hooks{}); err == nil || !strings.Contains(err.Error(), "not editable") {
+		t.Fatalf("expected non-editable target error on chipRef, got %v", err)
+	}
+
+	// 2. Test ARIA combobox wrapper with ActFill + ActPress("Enter"), open ShadowRoot combobox,
+	// strict contenteditable (fill, replace, clear), Lexical beforeinput editor (fill, replace, clear),
+	// and React _valueTracker controlled <select> (direct + wrapper).
+	res1, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActFill, Ref: comboRef, Text: "is:issue label:bug"},
+		{Kind: ActPress, Ref: comboRef, Key: "Enter"},
+		{Kind: ActFill, Ref: shadowComboRef, Text: "shadow:ok"},
+		{Kind: ActPress, Ref: shadowComboRef, Key: "Enter"},
+		{Kind: ActFill, Ref: ceStrictRef, Text: "first draft"},
+		{Kind: ActFill, Ref: ceStrictRef, Text: "replaced clean"},
+		{Kind: ActFill, Ref: ceLexRef, Text: "lexical updated"},
+		{Kind: ActSelect, Ref: prioSelectRef, Text: "Priority High"},
+		{Kind: ActSelect, Ref: wrappedSelectRef, Text: "Alice"},
+		{Kind: ActEvalJS, Text: `JSON.stringify(window.__spa)`},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("Act SPA batch 1 failed: %v", err)
+	}
+	for _, want := range []string{
+		`"comboState":"is:issue label:bug"`,
+		`"comboLastInputType":"insertText"`,
+		`"comboLastData":"is:issue label:bug"`,
+		`"comboIsInputEvent":true`,
+		`"comboSubmissions":["is:issue label:bug"]`,
+		`"shadowState":"shadow:ok"`,
+		`"shadowSubmissions":["shadow:ok"]`,
+		`"ceStrictState":"replaced clean"`,
+		`"ceStrictBeforeInputs":["insertText:first draft","insertText:replaced clean"]`,
+		`"lexicalState":"lexical updated"`,
+		`"lexicalFiberIntact":true`,
+		`"priorityState":"p1"`,
+		`"assigneeState":"alice"`,
+	} {
+		if !strings.Contains(res1.EvalOutput, want) {
+			t.Fatalf("batch 1 EvalOutput missing %s; got %s", want, res1.EvalOutput)
+		}
+	}
+
+	// 3. Test clearing contenteditable editors with ActFill("") AND ARIA combobox wrapper with ActType + ActPress("Enter").
+	res2, err := eng.Act(ctx, tab.ID, res1.Snapshot.ID, []Action{
+		{Kind: ActFill, Ref: ceStrictRef, Text: ""},
+		{Kind: ActFill, Ref: ceLexRef, Text: ""},
+		{Kind: ActFill, Ref: comboRef, Text: ""},
+		{Kind: ActType, Ref: comboRef, Text: "author:rsc"},
+		{Kind: ActPress, Ref: comboRef, Key: "Enter"},
+		{Kind: ActEvalJS, Text: `JSON.stringify(window.__spa)`},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("Act SPA batch 2 failed: %v", err)
+	}
+	for _, want := range []string{
+		`"ceStrictState":""`,
+		`"lexicalState":""`,
+		`"lexicalFiberIntact":true`,
+		`"comboState":"author:rsc"`,
+		`"comboSubmissions":["is:issue label:bug","author:rsc"]`,
+	} {
+		if !strings.Contains(res2.EvalOutput, want) {
+			t.Fatalf("batch 2 EvalOutput missing %s; got %s", want, res2.EvalOutput)
+		}
+	}
+}
+
+func TestActDynamicSPAWorkflowFilterModalAndMultiTab(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		issue42  = "Needs triage"
+		ackCount int
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/issues", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(50 * time.Millisecond)
+		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+		status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+		mu.Lock()
+		note := issue42
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if status == "closed" && strings.Contains(q, "memory leak") {
+			_, _ = fmt.Fprintf(w, `[{"id":42,"title":"Issue #42: Worker memory leak","status":"closed","note":%q}]`, note)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `[{"id":10,"title":"Issue #10: Docs typo","status":"open","note":"open item"}]`)
+	})
+	mux.HandleFunc("/api/save", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(40 * time.Millisecond)
+		note := r.URL.Query().Get("note")
+		mu.Lock()
+		issue42 = note
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"ok":true,"note":%q}`, note)
+	})
+	mux.HandleFunc("/api/ack", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		ackCount++
+		c := ackCount
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"acks":%d}`, c)
+	})
+	mux.HandleFunc("/issue/42", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		note := issue42
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html>
+<html>
+<head><title>Issue 42 Detail</title></head>
+<body>
+  <h1>Detail: %s</h1>
+  <button id="ack-btn" type="button">Acknowledge</button>
+  <h2 id="ack-status">ready</h2>
+  <script>
+    document.getElementById('ack-btn').addEventListener('click', function() {
+      fetch('/api/ack').then(r => r.json()).then(d => {
+        document.getElementById('ack-status').textContent = 'acked:' + d.acks;
+      });
+    });
+  </script>
+</body>
+</html>`, note)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head><title>Issues SPA Dashboard</title></head>
+<body style="margin:0;padding:16px;font-family:sans-serif">
+  <h1>Issues Dashboard</h1>
+  <div style="display:flex;gap:8px;align-items:center">
+    <div id="filter-combo" role="combobox" aria-expanded="false" aria-label="Filter Issues"
+         style="border:1px solid #666;padding:4px;min-width:220px">
+      <input id="filter-input" type="text" value="" />
+    </div>
+    <select id="status-select" aria-label="Status Filter">
+      <option value="open" selected>Open</option>
+      <option value="closed">Closed</option>
+    </select>
+  </div>
+
+  <div id="results" style="margin-top:16px">
+    <p>Issue #10: Docs typo</p>
+  </div>
+
+  <div id="modal-root"></div>
+
+  <script>
+    var state = { q: '', status: 'open', items: [] };
+
+    // Attach React-style _valueTracker to status <select>.
+    (function() {
+      var sel = document.getElementById('status-select');
+      var desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+      var tracked = 'open';
+      Object.defineProperty(sel, 'value', {
+        configurable: true,
+        get: function() { return desc.get.call(this); },
+        set: function(v) { tracked = String(v); desc.set.call(this, v); }
+      });
+      sel.addEventListener('change', function() {
+        var cur = String(desc.get.call(sel));
+        if (cur === tracked) return;
+        tracked = cur;
+        state.status = cur;
+      });
+    })();
+
+    var inp = document.getElementById('filter-input');
+    inp.addEventListener('input', function(e) {
+      if (e instanceof InputEvent) {
+        state.q = inp.value;
+      }
+    });
+    inp.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        runSearch();
+      }
+    });
+
+    function runSearch() {
+      var url = '/api/issues?q=' + encodeURIComponent(state.q) + '&status=' + encodeURIComponent(state.status);
+      history.pushState(null, '', '/?q=' + encodeURIComponent(state.q) + '&status=' + encodeURIComponent(state.status));
+      fetch(url).then(r => r.json()).then(items => {
+        state.items = items;
+        renderResults();
+      });
+    }
+
+    function renderResults() {
+      var box = document.getElementById('results');
+      box.innerHTML = '';
+      state.items.forEach(function(item) {
+        var row = document.createElement('div');
+        var h = document.createElement('h2');
+        h.textContent = item.title + ' [' + item.note + ']';
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Edit Issue #' + item.id;
+        btn.addEventListener('click', function() { openModal(item); });
+        row.appendChild(h);
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    }
+
+    function openModal(item) {
+      var root = document.getElementById('modal-root');
+      root.innerHTML =
+        '<div role="dialog" aria-modal="true" aria-label="Edit Issue Modal" style="border:2px solid #111;padding:12px;background:#fff">' +
+          '<h3>Editing #' + item.id + '</h3>' +
+          '<div id="modal-note" contenteditable="true" role="textbox" aria-label="Resolution Note" style="border:1px solid #888;padding:6px;min-height:28px">' + item.note + '</div>' +
+          '<button id="modal-save" type="button">Save Changes</button>' +
+        '</div>';
+      var noteEl = document.getElementById('modal-note');
+      var draftNote = item.note;
+      noteEl.addEventListener('input', function(e) {
+        if (e instanceof InputEvent) {
+          draftNote = noteEl.textContent;
+        }
+      });
+      document.getElementById('modal-save').addEventListener('click', function() {
+        fetch('/api/save?note=' + encodeURIComponent(draftNote)).then(r => r.json()).then(res => {
+          item.note = res.note;
+          root.innerHTML = '';
+          renderResults();
+        });
+      });
+    }
+  </script>
+</body>
+</html>`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Step 1: Open SPA dashboard in Tab 1, filter by controlled <select> + ARIA combobox + Enter + WaitSettle.
+	tab1, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("OpenTab 1: %v", err)
+	}
+	snap1, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab1.ID})
+	if err != nil {
+		t.Fatalf("Snapshot 1: %v", err)
+	}
+
+	statusRef := findRefByRoleAndName(t, snap1.Elements, "combobox", "Status Filter")
+	filterComboRef := findRefByRoleAndName(t, snap1.Elements, "combobox", "Filter Issues")
+
+	filterRes, err := eng.Act(ctx, tab1.ID, snap1.ID, []Action{
+		{Kind: ActSelect, Ref: statusRef, Text: "Closed"},
+		{Kind: ActFill, Ref: filterComboRef, Text: "memory leak"},
+		{Kind: ActPress, Ref: filterComboRef, Key: "Enter"},
+		{Kind: ActWaitSettle, TimeoutMs: 3000},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("filter Act failed: %v", err)
+	}
+	if !strings.Contains(filterRes.Snapshot.URL, "status=closed") || !strings.Contains(filterRes.Snapshot.URL, "memory") {
+		t.Fatalf("expected SPA pushState URL update, got %q", filterRes.Snapshot.URL)
+	}
+	findRefByRoleAndName(t, filterRes.Snapshot.Elements, "heading", "Issue #42: Worker memory leak [Needs triage]")
+	editBtnRef := findRefByRoleAndName(t, filterRes.Snapshot.Elements, "button", "Edit Issue #42")
+
+	// Step 2: Open modal dialog, replace contenteditable note, save, and wait for async settle + modal close.
+	openModalRes, err := eng.Act(ctx, tab1.ID, filterRes.Snapshot.ID, []Action{
+		{Kind: ActClick, Ref: editBtnRef},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("open modal Act failed: %v", err)
+	}
+	noteRef := findRefByRoleAndName(t, openModalRes.Snapshot.Elements, "textbox", "Resolution Note")
+	saveRef := findRefByRoleAndName(t, openModalRes.Snapshot.Elements, "button", "Save Changes")
+
+	saveRes, err := eng.Act(ctx, tab1.ID, openModalRes.Snapshot.ID, []Action{
+		{Kind: ActFill, Ref: noteRef, Text: "Fixed in pool cleanup"},
+		{Kind: ActClick, Ref: saveRef},
+		{Kind: ActWaitSettle, TimeoutMs: 3000},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("save modal Act failed: %v", err)
+	}
+	findRefByRoleAndName(t, saveRes.Snapshot.Elements, "heading", "Issue #42: Worker memory leak [Fixed in pool cleanup]")
+	for _, el := range saveRes.Snapshot.Elements {
+		if el.Role == "dialog" || strings.Contains(el.Name, "Save Changes") {
+			t.Fatalf("expected modal dialog to be closed after save, found %+v", el)
+		}
+	}
+
+	// Step 3: Open Tab 2 to verify persisted detail view, acknowledge async, switch back to Tab 1, and close Tab 2.
+	tab2, err := eng.OpenTab(ctx, srv.URL+"/issue/42")
+	if err != nil {
+		t.Fatalf("OpenTab 2: %v", err)
+	}
+	snap2, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab2.ID})
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+	findRefByRoleAndName(t, snap2.Elements, "heading", "Detail: Fixed in pool cleanup")
+	ackRef := findRefByRoleAndName(t, snap2.Elements, "button", "Acknowledge")
+
+	ackRes, err := eng.Act(ctx, tab2.ID, snap2.ID, []Action{
+		{Kind: ActClick, Ref: ackRef},
+		{Kind: ActWaitSettle, TimeoutMs: 3000},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("ack Act on Tab 2 failed: %v", err)
+	}
+	findRefByRoleAndName(t, ackRes.Snapshot.Elements, "heading", "acked:1")
+
+	if err := eng.ActivateTab(ctx, tab1.ID); err != nil {
+		t.Fatalf("ActivateTab(tab1): %v", err)
+	}
+	activeSnap, err := eng.Snapshot(ctx, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("Snapshot active tab: %v", err)
+	}
+	if activeSnap.Title != "Issues SPA Dashboard" {
+		t.Fatalf("active tab Title = %q, want %q", activeSnap.Title, "Issues SPA Dashboard")
+	}
+	if err := eng.CloseTab(ctx, tab2.ID); err != nil {
+		t.Fatalf("CloseTab(tab2): %v", err)
+	}
+}
