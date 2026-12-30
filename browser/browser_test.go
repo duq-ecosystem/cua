@@ -94,6 +94,37 @@ func TestParseKeyChord(t *testing.T) {
 	}
 }
 
+func TestBrowserActionKindValid(t *testing.T) {
+	validKinds := []ActionKind{
+		ActClick,
+		ActDoubleClick,
+		ActRightClick,
+		ActHover,
+		ActFill,
+		ActType,
+		ActPress,
+		ActSelect,
+		ActScroll,
+		ActDrag,
+		ActNavigate,
+		ActEvalJS,
+		ActWaitSettle,
+	}
+	if len(validKinds) != 13 {
+		t.Fatalf("expected 13 browser ActionKind values, got %d", len(validKinds))
+	}
+	for _, k := range validKinds {
+		if !k.Valid() {
+			t.Fatalf("expected browser ActionKind %q to be Valid()", k)
+		}
+	}
+	for _, invalid := range []ActionKind{"", "bogus"} {
+		if invalid.Valid() {
+			t.Fatalf("expected %q to be invalid", invalid)
+		}
+	}
+}
+
 func TestActAllActionKinds(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -212,23 +243,23 @@ func TestActAllActionKinds(t *testing.T) {
 	dragEl := findElementByRoleAndName(t, snap.Elements, "button", "Drag Box")
 	asyncRef := findRefByRoleAndName(t, snap.Elements, "button", "Spawn Delayed")
 
-	res, err := eng.Act(ctx, tab.ID, snap.ID, []cua.Action{
-		{Kind: cua.ActFill, Ref: fillRef, Text: "filled-value"},
-		{Kind: cua.ActFill, Ref: customRef, Text: "custom-ok"},
-		{Kind: cua.ActType, Ref: typeRef, Text: "typed"},
-		{Kind: cua.ActPress, Ref: typeRef, Key: "Enter"},
-		{Kind: cua.ActPress, Ref: typeRef, Key: "Ctrl+A"},
-		{Kind: cua.ActSelect, Ref: selectRef, Text: "Green"},
-		{Kind: cua.ActClick, Ref: "@" + clickRef},
-		{Kind: cua.ActDoubleClick, Ref: dblRef},
-		{Kind: cua.ActRightClick, Ref: rclickRef},
-		{Kind: cua.ActHover, Ref: hoverRef},
-		{Kind: cua.ActDrag, Ref: dragEl.Ref, ToX: dragEl.Bounds.X + dragEl.Bounds.W/2 + 120, ToY: dragEl.Bounds.Y + dragEl.Bounds.H/2},
-		{Kind: cua.ActClick, Ref: asyncRef},
-		{Kind: cua.ActWaitSettle, TimeoutMs: 1000},
-		{Kind: cua.ActScroll, DeltaY: 300},
-		{Kind: cua.ActEvalJS, Text: `JSON.stringify({log: window.__log, settled: !!document.getElementById('settled-node'), scrollY: window.scrollY})`},
-	}, false, cua.Hooks{})
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActFill, Ref: fillRef, Text: "filled-value"},
+		{Kind: ActFill, Ref: customRef, Text: "custom-ok"},
+		{Kind: ActType, Ref: typeRef, Text: "typed"},
+		{Kind: ActPress, Ref: typeRef, Key: "Enter"},
+		{Kind: ActPress, Ref: typeRef, Key: "Ctrl+A"},
+		{Kind: ActSelect, Ref: selectRef, Text: "Green"},
+		{Kind: ActClick, Ref: "@" + clickRef},
+		{Kind: ActDoubleClick, Ref: dblRef},
+		{Kind: ActRightClick, Ref: rclickRef},
+		{Kind: ActHover, Ref: hoverRef},
+		{Kind: ActDrag, Ref: dragEl.Ref, ToX: dragEl.Bounds.X + dragEl.Bounds.W/2 + 120, ToY: dragEl.Bounds.Y + dragEl.Bounds.H/2},
+		{Kind: ActClick, Ref: asyncRef},
+		{Kind: ActWaitSettle, TimeoutMs: 1000},
+		{Kind: ActScroll, DeltaY: 300},
+		{Kind: ActEvalJS, Text: `JSON.stringify({log: window.__log, settled: !!document.getElementById('settled-node'), scrollY: window.scrollY})`},
+	}, false, Hooks{})
 	if err != nil {
 		t.Fatalf("Act batch 1 failed: %v", err)
 	}
@@ -261,10 +292,10 @@ func TestActAllActionKinds(t *testing.T) {
 	}
 
 	// Test ActNavigate in its own step.
-	navRes, err := eng.Act(ctx, tab.ID, res.Snapshot.ID, []cua.Action{
-		{Kind: cua.ActNavigate, Text: srv.URL + "/next"},
-		{Kind: cua.ActWaitSettle, TimeoutMs: 1000},
-	}, false, cua.Hooks{})
+	navRes, err := eng.Act(ctx, tab.ID, res.Snapshot.ID, []Action{
+		{Kind: ActNavigate, Text: srv.URL + "/next"},
+		{Kind: ActWaitSettle, TimeoutMs: 1000},
+	}, false, Hooks{})
 	if err != nil {
 		t.Fatalf("ActNavigate failed: %v", err)
 	}
@@ -317,10 +348,10 @@ func TestActSPAMidBatchStaleRefDetection(t *testing.T) {
 	refReplace := findRefByRoleAndName(t, snap.Elements, "button", "Replace UI")
 	refOld := findRefByRoleAndName(t, snap.Elements, "button", "Old Action")
 
-	res, err := eng.Act(ctx, tab.ID, snap.ID, []cua.Action{
-		{Kind: cua.ActClick, Ref: refReplace},
-		{Kind: cua.ActClick, Ref: refOld},
-	}, false, cua.Hooks{})
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActClick, Ref: refReplace},
+		{Kind: ActClick, Ref: refOld},
+	}, false, Hooks{})
 	if err == nil {
 		t.Fatalf("expected stale ref error, got nil (res=%+v)", res)
 	}
@@ -338,10 +369,10 @@ func TestActSPAMidBatchStaleRefDetection(t *testing.T) {
 	// Also verify mid-batch visibility: hidden triggers stale-ref detection.
 	refHide := findRefByRoleAndName(t, res.Snapshot.Elements, "button", "Hide Next")
 	refSoonHidden := findRefByRoleAndName(t, res.Snapshot.Elements, "button", "Soon Hidden")
-	visRes, visErr := eng.Act(ctx, tab.ID, res.Snapshot.ID, []cua.Action{
-		{Kind: cua.ActClick, Ref: refHide},
-		{Kind: cua.ActClick, Ref: refSoonHidden},
-	}, false, cua.Hooks{})
+	visRes, visErr := eng.Act(ctx, tab.ID, res.Snapshot.ID, []Action{
+		{Kind: ActClick, Ref: refHide},
+		{Kind: ActClick, Ref: refSoonHidden},
+	}, false, Hooks{})
 	if visErr == nil || !strings.Contains(visErr.Error(), refSoonHidden) {
 		t.Fatalf("expected stale ref error for visibility:hidden ref %q, got (%+v, %v)", refSoonHidden, visRes, visErr)
 	}
@@ -353,9 +384,9 @@ func TestActSPAMidBatchStaleRefDetection(t *testing.T) {
 	}
 
 	// Also verify unknown snapshotID fails cleanly with a fresh snapshot.
-	unkRes, unkErr := eng.Act(ctx, tab.ID, "s999999", []cua.Action{
-		{Kind: cua.ActClick, Ref: "e1"},
-	}, false, cua.Hooks{})
+	unkRes, unkErr := eng.Act(ctx, tab.ID, "s999999", []Action{
+		{Kind: ActClick, Ref: "e1"},
+	}, false, Hooks{})
 	if unkErr == nil || !strings.Contains(unkErr.Error(), "s999999") {
 		t.Fatalf("expected unknown snapshot error, got (%+v, %v)", unkRes, unkErr)
 	}
@@ -398,10 +429,10 @@ func TestActHooksOnStepAndInterrupt(t *testing.T) {
 	var checks int
 	var stepIndices []int
 	var stepBounds []*cua.Rect
-	res, err := eng.Act(ctx, tab.ID, snap.ID, []cua.Action{
-		{Kind: cua.ActClick, Ref: b1},
-		{Kind: cua.ActClick, Ref: b2},
-	}, false, cua.Hooks{
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActClick, Ref: b1},
+		{Kind: ActClick, Ref: b2},
+	}, false, Hooks{
 		ShouldInterrupt: func() (string, bool) {
 			checks++
 			if checks == 2 {
@@ -409,7 +440,7 @@ func TestActHooksOnStepAndInterrupt(t *testing.T) {
 			}
 			return "", false
 		},
-		OnStep: func(index int, _ cua.Action, bounds *cua.Rect) {
+		OnStep: func(index int, _ Action, bounds *cua.Rect) {
 			stepIndices = append(stepIndices, index)
 			stepBounds = append(stepBounds, bounds)
 		},
@@ -438,9 +469,9 @@ func TestActHooksOnStepAndInterrupt(t *testing.T) {
 	defer shortCancel()
 	_, _ = eng.Snapshot(shortCtx, SnapshotOptions{TabID: tab.ID})
 
-	verifyRes, err := eng.Act(ctx, tab.ID, res.Snapshot.ID, []cua.Action{
-		{Kind: cua.ActEvalJS, Text: `window.hits.join(',')`},
-	}, false, cua.Hooks{})
+	verifyRes, err := eng.Act(ctx, tab.ID, res.Snapshot.ID, []Action{
+		{Kind: ActEvalJS, Text: `window.hits.join(',')`},
+	}, false, Hooks{})
 	if err != nil {
 		t.Fatalf("follow-up Act after short callerCtx failed: %v", err)
 	}

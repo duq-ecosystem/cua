@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/jezek/xgb"
@@ -288,10 +287,6 @@ func (b *linuxX11Backend) FocusWindow(ctx context.Context, id string) error {
 	return nil
 }
 
-func (b *linuxX11Backend) Elements(_ context.Context, _ string) ([]rawElement, error) {
-	return nil, nil
-}
-
 func (b *linuxX11Backend) CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (image.Image, int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, 0, err
@@ -546,10 +541,6 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 	}
 	b.conn.Sync()
 	return nil
-}
-
-func (b *linuxX11Backend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
-	return probeSettle(ctx, timeout, 0, nil)
 }
 
 func (b *linuxX11Backend) CursorPos() (int, int, bool) {

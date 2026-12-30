@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/godbus/dbus/v5"
@@ -115,10 +114,6 @@ func (b *linuxWaylandBackend) FocusWindow(ctx context.Context, id string) error 
 		return errors.New("cua/desktop: Wayland window focus requires AT-SPI2")
 	}
 	return b.atspi.focusWindow(ctx, id)
-}
-
-func (b *linuxWaylandBackend) Elements(_ context.Context, _ string) ([]rawElement, error) {
-	return nil, nil
 }
 
 func (b *linuxWaylandBackend) CaptureImage(ctx context.Context, crop *cua.Rect, _ string) (image.Image, int, int, error) {
@@ -386,10 +381,6 @@ func (b *linuxWaylandBackend) PressKey(ctx context.Context, key string) error {
 		}
 		return nil
 	})
-}
-
-func (b *linuxWaylandBackend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
-	return probeSettle(ctx, timeout, 0, nil)
 }
 
 func (b *linuxWaylandBackend) CursorPos() (int, int, bool) {

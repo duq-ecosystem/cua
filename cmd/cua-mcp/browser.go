@@ -89,6 +89,50 @@ func (a *browserEngineAdapter) Snapshot(ctx context.Context, opts cuamcp.Browser
 	})
 }
 
-func (a *browserEngineAdapter) Act(ctx context.Context, tabID, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error) {
-	return a.eng.Act(ctx, tabID, snapshotID, steps, vision, hooks)
+func (a *browserEngineAdapter) Act(ctx context.Context, tabID, snapshotID string, steps []cuamcp.BrowserAction, vision bool, hooks cuamcp.BrowserHooks) (cuamcp.BrowserActResult, error) {
+	bSteps := make([]browser.Action, len(steps))
+	for i, s := range steps {
+		bSteps[i] = browser.Action{
+			Kind:      browser.ActionKind(s.Kind),
+			Ref:       s.Ref,
+			X:         s.X,
+			Y:         s.Y,
+			ToX:       s.ToX,
+			ToY:       s.ToY,
+			Text:      s.Text,
+			Key:       s.Key,
+			DeltaX:    s.DeltaX,
+			DeltaY:    s.DeltaY,
+			TimeoutMs: s.TimeoutMs,
+		}
+	}
+	var bHooks browser.Hooks
+	if hooks.OnStep != nil {
+		onStep := hooks.OnStep
+		bHooks.OnStep = func(index int, act browser.Action, bounds *cua.Rect) {
+			onStep(index, cuamcp.BrowserAction{
+				Kind:      cuamcp.BrowserActionKind(act.Kind),
+				Ref:       act.Ref,
+				X:         act.X,
+				Y:         act.Y,
+				ToX:       act.ToX,
+				ToY:       act.ToY,
+				Text:      act.Text,
+				Key:       act.Key,
+				DeltaX:    act.DeltaX,
+				DeltaY:    act.DeltaY,
+				TimeoutMs: act.TimeoutMs,
+			}, bounds)
+		}
+	}
+	bHooks.ShouldInterrupt = hooks.ShouldInterrupt
+
+	res, err := a.eng.Act(ctx, tabID, snapshotID, bSteps, vision, bHooks)
+	return cuamcp.BrowserActResult{
+		Completed:       res.Completed,
+		Interrupted:     res.Interrupted,
+		InterruptReason: res.InterruptReason,
+		EvalOutput:      res.EvalOutput,
+		Snapshot:        res.Snapshot,
+	}, err
 }

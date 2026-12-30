@@ -27,9 +27,9 @@ type stubBrowser struct {
 	snapErr      error
 	lastActTabID string
 	lastActSnap  string
-	lastActSteps []cua.Action
+	lastActSteps []cuamcp.BrowserAction
 	lastActVis   bool
-	actResult    cua.ActResult
+	actResult    cuamcp.BrowserActResult
 	actErr       error
 }
 
@@ -67,7 +67,7 @@ func (b *stubBrowser) Snapshot(_ context.Context, opts cuamcp.BrowserSnapshotOpt
 	return b.snapResult, b.snapErr
 }
 
-func (b *stubBrowser) Act(_ context.Context, tabID, snapshotID string, steps []cua.Action, vision bool, _ cua.Hooks) (cua.ActResult, error) {
+func (b *stubBrowser) Act(_ context.Context, tabID, snapshotID string, steps []cuamcp.BrowserAction, vision bool, _ cuamcp.BrowserHooks) (cuamcp.BrowserActResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.lastActTabID = tabID
@@ -392,7 +392,7 @@ func TestActHappyPathInterruptionStaleRefAndDisplaylessIsolation(t *testing.T) {
 	cs, _ := connectTestServer(t, cuamcp.Config{Browser: browser, Desktop: desktop})
 
 	// 1. Happy path with vision=true and EvalOutput
-	browser.actResult = cua.ActResult{
+	browser.actResult = cuamcp.BrowserActResult{
 		Completed:  2,
 		EvalOutput: "Example Title",
 		Snapshot: cua.Snapshot{
@@ -441,7 +441,7 @@ func TestActHappyPathInterruptionStaleRefAndDisplaylessIsolation(t *testing.T) {
 	}
 
 	// 3. Mid-batch stale-ref error returning IsError: true WITH refreshed snapshot text
-	browser.actResult = cua.ActResult{
+	browser.actResult = cuamcp.BrowserActResult{
 		Completed: 1,
 		Snapshot: cua.Snapshot{
 			ID:       "snap-refreshed",
@@ -463,7 +463,7 @@ func TestActHappyPathInterruptionStaleRefAndDisplaylessIsolation(t *testing.T) {
 
 	// 4. Displayless desktop error surfaced as IsError: true while browser_* still succeeds
 	browser.actErr = nil
-	browser.actResult = cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "snap-ok"}}
+	browser.actResult = cuamcp.BrowserActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "snap-ok"}}
 	desktop.winErr = errors.New("cua/desktop: no active graphical display")
 	desktop.snapErr = errors.New("cua/desktop: no active graphical display")
 	desktop.actResult = cua.ActResult{}
@@ -553,7 +553,7 @@ func TestActionsAliasFocusAliasAndScreenActWindowID(t *testing.T) {
 	t.Parallel()
 
 	browser := &stubBrowser{
-		actResult: cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "b-snap-2"}},
+		actResult: cuamcp.BrowserActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "b-snap-2"}},
 	}
 	desktop := &stubDesktop{
 		actResult: cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "d-snap-2"}},
@@ -581,7 +581,7 @@ func TestActionsAliasFocusAliasAndScreenActWindowID(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("browser_act with actions returned IsError: %v", res.Content)
 	}
-	if len(browser.lastActSteps) != 1 || browser.lastActSteps[0].Kind != cua.ActClick || browser.lastActSteps[0].Ref != "e3" {
+	if len(browser.lastActSteps) != 1 || browser.lastActSteps[0].Kind != cuamcp.BrowserActClick || browser.lastActSteps[0].Ref != "e3" {
 		t.Fatalf("unexpected browser.lastActSteps: %+v", browser.lastActSteps)
 	}
 
@@ -627,5 +627,48 @@ func TestActionsAliasFocusAliasAndScreenActWindowID(t *testing.T) {
 		if !res.IsError {
 			t.Fatalf("expected IsError=true for %s without steps or actions", tool)
 		}
+	}
+}
+
+func TestSegregatedActionSchemasAndScreenActRejectsBrowserOnlyKinds(t *testing.T) {
+	t.Parallel()
+
+	browser := &stubBrowser{}
+	desktop := &stubDesktop{}
+	cs, _ := connectTestServer(t, cuamcp.Config{Browser: browser, Desktop: desktop})
+
+	toolsRes, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var browserActSchemaJSON, screenActSchemaJSON string
+	for _, tool := range toolsRes.Tools {
+		raw, mErr := json.Marshal(tool.InputSchema)
+		if mErr != nil {
+			t.Fatalf("marshal %s InputSchema: %v", tool.Name, mErr)
+		}
+		switch tool.Name {
+		case "browser_act":
+			browserActSchemaJSON = string(raw)
+		case "screen_act":
+			screenActSchemaJSON = string(raw)
+		}
+	}
+	if !strings.Contains(browserActSchemaJSON, `"navigate"`) || !strings.Contains(browserActSchemaJSON, `"eval_js"`) {
+		t.Fatalf("browser_act schema missing navigate/eval_js: %s", browserActSchemaJSON)
+	}
+	if strings.Contains(screenActSchemaJSON, `"navigate"`) || strings.Contains(screenActSchemaJSON, `"eval_js"`) {
+		t.Fatalf("screen_act schema leaked browser-only actions: %s", screenActSchemaJSON)
+	}
+
+	// Verify raw wire call bypassing client schema validation still rejects browser-only kinds before FocusWindow or Act.
+	for _, badKind := range []string{"navigate", "eval_js", "bogus"} {
+		res := callTool(t, cs, "screen_act", json.RawMessage(`{"window_id":"w1","steps":[{"kind":"`+badKind+`"}]}`))
+		if !res.IsError {
+			t.Fatalf("expected screen_act to reject kind %q", badKind)
+		}
+	}
+	if len(desktop.calls) != 0 {
+		t.Fatalf("expected zero FocusWindow/Act calls on invalid screen_act kinds, got %v", desktop.calls)
 	}
 }

@@ -597,10 +597,10 @@ func TestActAllActionKindsAndUnsupported(t *testing.T) {
 		t.Fatalf("typed=%v, want %v", backend.typed, wantTyped)
 	}
 
-	for _, unsupported := range []cua.ActionKind{cua.ActNavigate, cua.ActEvalJS} {
+	for _, unsupported := range []cua.ActionKind{"navigate", "eval_js", "bogus"} {
 		uRes, uErr := drv.Act(ctx, snap.ID, []cua.Action{{Kind: unsupported}}, false, cua.Hooks{})
 		if uErr == nil {
-			t.Fatalf("expected error for unsupported action %s", unsupported)
+			t.Fatalf("expected error for unknown action %s", unsupported)
 		}
 		if uRes.Completed != 0 || uRes.Snapshot.ID == "" {
 			t.Fatalf("expected Completed=0 and fresh snapshot for %s, got %+v", unsupported, uRes)
@@ -780,21 +780,23 @@ func TestCursorDriftGuardMethodsAndConcurrency(t *testing.T) {
 }
 
 func TestMarkRendererPluggable(t *testing.T) {
-	orig := MarkRenderer
-	t.Cleanup(func() { MarkRenderer = orig })
+	t.Parallel()
 
 	var capturedElems []cua.Element
-	MarkRenderer = func(src image.Image, elems []cua.Element, maxEdge, quality int) ([]byte, int, int, error) {
+	renderer := func(_ image.Image, elems []cua.Element, _, _ int) ([]byte, int, int, error) {
 		capturedElems = append([]cua.Element(nil), elems...)
 		return []byte{0xff, 0xd8, 0xff, 0xd9}, 111, 222, nil
 	}
 
-	drv := newDriver(&fakePlatformBackend{
+	drv := newDriverWithConfig(&fakePlatformBackend{
 		elements: []rawElement{
 			{Role: "button", Name: "A", Bounds: cua.Rect{X: 150, Y: 260, W: 40, H: 20}},
 		},
 		captureOriginX: 100,
 		captureOriginY: 200,
+	}, Config{
+		MarkRenderer:     renderer,
+		DriftThresholdPx: 25,
 	})
 
 	snap, err := drv.Snapshot(context.Background(), SnapshotOptions{Vision: true, Marks: true})
@@ -817,6 +819,13 @@ func TestMarkRendererPluggable(t *testing.T) {
 	}
 	if capturedElems != nil {
 		t.Fatalf("expected nil elements passed to MarkRenderer when Marks=false, got %+v", capturedElems)
+	}
+
+	if _, err := OpenWithConfig(Config{
+		Env:          func(string) (string, bool) { return "", false },
+		MarkRenderer: renderer,
+	}); !errors.Is(err, ErrNoDisplay) {
+		t.Fatalf("OpenWithConfig without display error = %v, want ErrNoDisplay", err)
 	}
 }
 

@@ -76,7 +76,7 @@ type mockBrowserBackend struct {
 	mu   sync.Mutex
 	tabs []cuamcp.Tab
 	snap cua.Snapshot
-	act  cua.ActResult
+	act  cuamcp.BrowserActResult
 }
 
 func (b *mockBrowserBackend) Tabs(_ context.Context) ([]cuamcp.Tab, error) {
@@ -103,7 +103,7 @@ func (b *mockBrowserBackend) Snapshot(_ context.Context, _ cuamcp.BrowserSnapsho
 	return b.snap, nil
 }
 
-func (b *mockBrowserBackend) Act(_ context.Context, _, _ string, _ []cua.Action, _ bool, _ cua.Hooks) (cua.ActResult, error) {
+func (b *mockBrowserBackend) Act(_ context.Context, _, _ string, _ []cuamcp.BrowserAction, _ bool, _ cuamcp.BrowserHooks) (cuamcp.BrowserActResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.act, nil
@@ -533,7 +533,7 @@ func TestBuildServerInjectedBrowserWithDisplaylessDesktop(t *testing.T) {
 			URL:      "https://example.com",
 			Elements: []cua.Element{{Ref: "e1", Role: "link", Name: "More"}},
 		},
-		act: cua.ActResult{
+		act: cuamcp.BrowserActResult{
 			Completed: 1,
 			Snapshot:  cua.Snapshot{ID: "bs-2"},
 		},

@@ -12,8 +12,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/duq-ecosystem/cua"
 )
 
 func TestReadDevToolsEndpoint(t *testing.T) {
@@ -232,11 +230,11 @@ func TestModeAttachKeepsExternalBrowserAlive(t *testing.T) {
 	inputRef := findRefByRoleAndName(t, snap.Elements, "textbox", "Message")
 	btnRef := findRefByRoleAndName(t, snap.Elements, "button", "Apply")
 
-	res, err := eng.Act(ctx, tab.ID, snap.ID, []cua.Action{
-		{Kind: cua.ActFill, Ref: inputRef, Text: "hello-attach"},
-		{Kind: cua.ActClick, Ref: btnRef},
-		{Kind: cua.ActEvalJS, Text: `document.getElementById('out').textContent`},
-	}, false, cua.Hooks{})
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActFill, Ref: inputRef, Text: "hello-attach"},
+		{Kind: ActClick, Ref: btnRef},
+		{Kind: ActEvalJS, Text: `document.getElementById('out').textContent`},
+	}, false, Hooks{})
 	if err != nil {
 		t.Fatalf("Act: %v", err)
 	}

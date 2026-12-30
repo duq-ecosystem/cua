@@ -1,4 +1,4 @@
-// Package cua defines compact accessibility snapshots, Set-of-Marks rendering, and batched action execution contracts for browser and desktop automation.
+// Package cua defines compact accessibility snapshots, Set-of-Marks rendering, and universal batched action contracts for UI automation.
 package cua
 
 import (
@@ -80,7 +80,7 @@ func (s Snapshot) Text() string {
 	return b.String()
 }
 
-// ActionKind identifies one atomic interaction in an execution batch.
+// ActionKind identifies one universal GUI interaction primitive in an execution batch.
 type ActionKind string
 
 const (
@@ -94,12 +94,30 @@ const (
 	ActSelect      ActionKind = "select"
 	ActScroll      ActionKind = "scroll"
 	ActDrag        ActionKind = "drag"
-	ActNavigate    ActionKind = "navigate"
-	ActEvalJS      ActionKind = "eval_js"
 	ActWaitSettle  ActionKind = "wait_settle"
 )
 
-// Action describes a single step inside a batched Act call.
+// Valid reports whether k is one of the 11 universal GUI action primitives.
+func (k ActionKind) Valid() bool {
+	switch k {
+	case ActClick,
+		ActDoubleClick,
+		ActRightClick,
+		ActHover,
+		ActFill,
+		ActType,
+		ActPress,
+		ActSelect,
+		ActScroll,
+		ActDrag,
+		ActWaitSettle:
+		return true
+	default:
+		return false
+	}
+}
+
+// Action describes a single universal GUI step inside a batched Act call.
 type Action struct {
 	Kind      ActionKind `json:"kind"`
 	Ref       string     `json:"ref,omitempty"`
@@ -120,11 +138,10 @@ type Hooks struct {
 	ShouldInterrupt func() (reason string, stop bool)
 }
 
-// ActResult reports the outcome of a batched Act execution along with the refreshed post-action Snapshot.
+// ActResult reports the outcome of a batched GUI Act execution along with the refreshed post-action Snapshot.
 type ActResult struct {
 	Completed       int      `json:"completed"`
 	Interrupted     bool     `json:"interrupted,omitempty"`
 	InterruptReason string   `json:"interrupt_reason,omitempty"`
-	EvalOutput      string   `json:"eval_output,omitempty"`
 	Snapshot        Snapshot `json:"snapshot"`
 }

@@ -114,7 +114,7 @@ func TestSnapshotText(t *testing.T) {
 	})
 }
 
-func TestActionKindConstants(t *testing.T) {
+func TestActionKindConstantsAndValid(t *testing.T) {
 	kinds := map[ActionKind]string{
 		ActClick:       "click",
 		ActDoubleClick: "double_click",
@@ -126,16 +126,22 @@ func TestActionKindConstants(t *testing.T) {
 		ActSelect:      "select",
 		ActScroll:      "scroll",
 		ActDrag:        "drag",
-		ActNavigate:    "navigate",
-		ActEvalJS:      "eval_js",
 		ActWaitSettle:  "wait_settle",
 	}
-	if len(kinds) != 13 {
-		t.Fatalf("expected 13 distinct ActionKind constants, got %d", len(kinds))
+	if len(kinds) != 11 {
+		t.Fatalf("expected 11 distinct universal ActionKind constants, got %d", len(kinds))
 	}
 	for k, want := range kinds {
 		if string(k) != want {
 			t.Fatalf("ActionKind %q != %q", k, want)
+		}
+		if !k.Valid() {
+			t.Fatalf("expected %q to be Valid()", k)
+		}
+	}
+	for _, invalid := range []ActionKind{"", "navigate", "eval_js", "bogus"} {
+		if invalid.Valid() {
+			t.Fatalf("expected %q to be invalid in universal cua.ActionKind", invalid)
 		}
 	}
 }
@@ -145,7 +151,6 @@ func TestJSONSerialization(t *testing.T) {
 		Completed:       2,
 		Interrupted:     true,
 		InterruptReason: "human takeover requested",
-		EvalOutput:      "ok",
 		Snapshot: Snapshot{
 			ID:     "snap-42",
 			URL:    "https://example.com",
@@ -179,7 +184,6 @@ func TestJSONSerialization(t *testing.T) {
 	if decoded.Completed != orig.Completed ||
 		decoded.Interrupted != orig.Interrupted ||
 		decoded.InterruptReason != orig.InterruptReason ||
-		decoded.EvalOutput != orig.EvalOutput ||
 		decoded.Snapshot.ID != orig.Snapshot.ID ||
 		decoded.Snapshot.URL != orig.Snapshot.URL ||
 		decoded.Snapshot.Title != orig.Snapshot.Title ||

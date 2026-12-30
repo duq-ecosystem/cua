@@ -46,8 +46,22 @@ const (
 	keysymSpace     = 0x0020
 )
 
+type linuxDisplayBackend interface {
+	Windows(ctx context.Context) ([]Window, error)
+	FocusWindow(ctx context.Context, id string) error
+	CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (img image.Image, originX, originY int, err error)
+	MoveMouse(ctx context.Context, x, y int) error
+	ClickMouse(ctx context.Context, x, y int, button mouseButton, count int) error
+	DragMouse(ctx context.Context, fromX, fromY, toX, toY int) error
+	ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error
+	TypeText(ctx context.Context, text string) error
+	PressKey(ctx context.Context, key string) error
+	CursorPos() (x, y int, ok bool)
+	Close() error
+}
+
 type linuxBackend struct {
-	display platformBackend
+	display linuxDisplayBackend
 	atspi   *atspiClient
 }
 
@@ -73,7 +87,7 @@ func openPlatformBackend(stateDir string, env func(string) (string, bool)) (plat
 	atspi := newATSPIClient(env)
 	preferWayland := waylandDisplay != "" && (strings.EqualFold(sessionType, "wayland") || x11Display == "")
 
-	var display platformBackend
+	var display linuxDisplayBackend
 	var err error
 
 	if preferWayland {

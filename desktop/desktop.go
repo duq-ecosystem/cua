@@ -34,10 +34,21 @@ const (
 // ErrNoDisplay indicates that no active graphical display session is available.
 var ErrNoDisplay = errors.New("cua/desktop: no active graphical display")
 
-// MarkRenderer encodes a screenshot image into JPEG bytes, optionally downscaling to
-// maxEdge and drawing Set-of-Marks overlays for elems. Callers may replace it to
-// customize visual annotation rendering.
-var MarkRenderer func(src image.Image, elems []cua.Element, maxEdge, quality int) (jpegBytes []byte, w, h int, err error) = cua.RenderMarks
+// MarkRenderFunc encodes a screenshot image into JPEG bytes, optionally downscaling to
+// maxEdge and drawing Set-of-Marks overlays for elems.
+type MarkRenderFunc func(src image.Image, elems []cua.Element, maxEdge, quality int) (jpegBytes []byte, w, h int, err error)
+
+// Config configures a desktop Driver opened via [OpenWithConfig].
+type Config struct {
+	// StateDir stores persistent backend permissions such as Wayland restore tokens.
+	StateDir string
+	// Env looks up environment variables (defaulting to os.LookupEnv when nil).
+	Env func(string) (string, bool)
+	// MarkRenderer customizes Set-of-Marks JPEG annotation (defaulting to cua.RenderMarks when nil).
+	MarkRenderer MarkRenderFunc
+	// DriftThresholdPx overrides DefaultDriftThresholdPx when positive.
+	DriftThresholdPx int
+}
 
 // Window describes a top-level graphical window on the desktop.
 type Window struct {
@@ -71,14 +82,23 @@ type Driver interface {
 // Open initializes a platform desktop driver using stateDir for any persistent backend
 // state and env for environment variable lookups (defaulting to os.LookupEnv if nil).
 func Open(stateDir string, env func(string) (string, bool)) (Driver, error) {
+	return OpenWithConfig(Config{
+		StateDir: stateDir,
+		Env:      env,
+	})
+}
+
+// OpenWithConfig initializes a platform desktop driver with explicit dependency injection.
+func OpenWithConfig(cfg Config) (Driver, error) {
+	env := cfg.Env
 	if env == nil {
 		env = os.LookupEnv
 	}
-	b, err := openPlatformBackend(stateDir, env)
+	b, err := openPlatformBackend(cfg.StateDir, env)
 	if err != nil {
 		return nil, err
 	}
-	return newDriver(b), nil
+	return newDriverWithConfig(b, cfg), nil
 }
 
 // CursorDriftGuard detects unexpected physical pointer movement between automated steps
@@ -217,7 +237,9 @@ type cachedSnapshot struct {
 }
 
 type driver struct {
-	backend platformBackend
+	backend          platformBackend
+	markRenderer     MarkRenderFunc
+	driftThresholdPx int
 
 	mu     sync.Mutex
 	nextID uint64
@@ -226,9 +248,23 @@ type driver struct {
 }
 
 func newDriver(b platformBackend) *driver {
+	return newDriverWithConfig(b, Config{})
+}
+
+func newDriverWithConfig(b platformBackend, cfg Config) *driver {
+	renderer := cfg.MarkRenderer
+	if renderer == nil {
+		renderer = cua.RenderMarks
+	}
+	threshold := cfg.DriftThresholdPx
+	if threshold <= 0 {
+		threshold = DefaultDriftThresholdPx
+	}
 	return &driver{
-		backend: b,
-		snaps:   make(map[string]*cachedSnapshot),
+		backend:          b,
+		markRenderer:     renderer,
+		driftThresholdPx: threshold,
+		snaps:            make(map[string]*cachedSnapshot),
 	}
 }
 
@@ -307,11 +343,7 @@ func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapsh
 		if maxEdge <= 0 {
 			maxEdge = DefaultMaxEdge
 		}
-		renderer := MarkRenderer
-		if renderer == nil {
-			renderer = cua.RenderMarks
-		}
-		jpegBytes, w, h, err := renderer(img, markElems, maxEdge, DefaultJPEGQuality)
+		jpegBytes, w, h, err := d.markRenderer(img, markElems, maxEdge, DefaultJPEGQuality)
 		if err != nil {
 			return cua.Snapshot{}, err
 		}
@@ -325,7 +357,7 @@ func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapsh
 }
 
 func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error) {
-	drift := NewCursorDriftGuard(d.CursorPos, DefaultDriftThresholdPx)
+	drift := NewCursorDriftGuard(d.CursorPos, d.driftThresholdPx)
 	drift.SeedFromCursor()
 	effectiveHooks := drift.WrapHooks(hooks)
 
@@ -536,8 +568,6 @@ func (d *driver) execStep(ctx context.Context, targetWindowID string, step cua.A
 			wait = maxSettleWait
 		}
 		return d.backend.WaitSettle(ctx, targetWindowID, wait)
-	case cua.ActNavigate, cua.ActEvalJS:
-		return fmt.Errorf("cua/desktop: unsupported action kind %q", step.Kind)
 	default:
 		return fmt.Errorf("cua/desktop: unknown action kind %q", step.Kind)
 	}

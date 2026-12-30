@@ -22,7 +22,7 @@ const (
 	DefaultServerName = "cua-mcp"
 
 	// DefaultServerVersion is the implementation version advertised by NewServer when Config.Version is empty.
-	DefaultServerVersion = "0.1.0"
+	DefaultServerVersion = "0.2.0"
 )
 
 // Tab describes a single open browser tab returned by a [BrowserBackend].
@@ -49,6 +49,63 @@ type BrowserSnapshotOptions struct {
 	MaxEdge int `json:"max_edge,omitempty"`
 }
 
+// BrowserActionKind identifies one browser interaction primitive (the 11 universal GUI primitives plus navigate and eval_js).
+type BrowserActionKind string
+
+const (
+	BrowserActClick       BrowserActionKind = BrowserActionKind(cua.ActClick)
+	BrowserActDoubleClick BrowserActionKind = BrowserActionKind(cua.ActDoubleClick)
+	BrowserActRightClick  BrowserActionKind = BrowserActionKind(cua.ActRightClick)
+	BrowserActHover       BrowserActionKind = BrowserActionKind(cua.ActHover)
+	BrowserActFill        BrowserActionKind = BrowserActionKind(cua.ActFill)
+	BrowserActType        BrowserActionKind = BrowserActionKind(cua.ActType)
+	BrowserActPress       BrowserActionKind = BrowserActionKind(cua.ActPress)
+	BrowserActSelect      BrowserActionKind = BrowserActionKind(cua.ActSelect)
+	BrowserActScroll      BrowserActionKind = BrowserActionKind(cua.ActScroll)
+	BrowserActDrag        BrowserActionKind = BrowserActionKind(cua.ActDrag)
+	BrowserActNavigate    BrowserActionKind = "navigate"
+	BrowserActEvalJS      BrowserActionKind = "eval_js"
+	BrowserActWaitSettle  BrowserActionKind = BrowserActionKind(cua.ActWaitSettle)
+)
+
+// Valid reports whether k is one of the 13 supported browser action primitives.
+func (k BrowserActionKind) Valid() bool {
+	if cua.ActionKind(k).Valid() {
+		return true
+	}
+	return k == BrowserActNavigate || k == BrowserActEvalJS
+}
+
+// BrowserAction describes one step inside a batched [BrowserBackend.Act] call.
+type BrowserAction struct {
+	Kind      BrowserActionKind `json:"kind"`
+	Ref       string            `json:"ref,omitempty"`
+	X         int               `json:"x,omitempty"`
+	Y         int               `json:"y,omitempty"`
+	ToX       int               `json:"to_x,omitempty"`
+	ToY       int               `json:"to_y,omitempty"`
+	Text      string            `json:"text,omitempty"`
+	Key       string            `json:"key,omitempty"`
+	DeltaX    int               `json:"delta_x,omitempty"`
+	DeltaY    int               `json:"delta_y,omitempty"`
+	TimeoutMs int               `json:"timeout_ms,omitempty"`
+}
+
+// BrowserHooks connects optional step observation and human-takeover interruption callbacks to a browser Act batch.
+type BrowserHooks struct {
+	OnStep          func(index int, act BrowserAction, bounds *cua.Rect)
+	ShouldInterrupt func() (reason string, stop bool)
+}
+
+// BrowserActResult reports the outcome of a batched [BrowserBackend.Act] execution, including optional eval_js output.
+type BrowserActResult struct {
+	Completed       int          `json:"completed"`
+	Interrupted     bool         `json:"interrupted,omitempty"`
+	InterruptReason string       `json:"interrupt_reason,omitempty"`
+	EvalOutput      string       `json:"eval_output,omitempty"`
+	Snapshot        cua.Snapshot `json:"snapshot"`
+}
+
 // BrowserBackend defines the browser automation operations surfaced by the MCP browser tools.
 type BrowserBackend interface {
 	// Tabs returns all currently open browser tabs.
@@ -62,7 +119,7 @@ type BrowserBackend interface {
 	// Snapshot captures the structural and optional visual state of a browser tab.
 	Snapshot(ctx context.Context, opts BrowserSnapshotOptions) (cua.Snapshot, error)
 	// Act executes a batch of browser actions against snapshotID and returns the refreshed state.
-	Act(ctx context.Context, tabID, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error)
+	Act(ctx context.Context, tabID, snapshotID string, steps []BrowserAction, vision bool, hooks BrowserHooks) (BrowserActResult, error)
 }
 
 // Window describes a single graphical desktop window returned by a [DesktopBackend].
@@ -103,7 +160,7 @@ type DesktopBackend interface {
 	FocusWindow(ctx context.Context, id string) error
 	// Snapshot captures the structural and optional visual state of the desktop or a window.
 	Snapshot(ctx context.Context, opts DesktopSnapshotOptions) (cua.Snapshot, error)
-	// Act executes a batch of desktop actions against snapshotID and returns the refreshed state.
+	// Act executes a batch of universal desktop GUI actions against snapshotID and returns the refreshed state.
 	Act(ctx context.Context, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error)
 }
 
@@ -216,14 +273,14 @@ func registerBrowserTools(server *sdk.Server, backend BrowserBackend) {
 				"steps": map[string]any{
 					"type":        "array",
 					"minItems":    1,
-					"items":       actionStepSchema(),
-					"description": "Ordered sequence of actions to execute.",
+					"items":       browserActionStepSchema(),
+					"description": "Ordered sequence of browser actions to execute.",
 				},
 				"actions": map[string]any{
 					"type":        "array",
 					"minItems":    1,
-					"items":       actionStepSchema(),
-					"description": "Alias for steps: ordered sequence of actions to execute.",
+					"items":       browserActionStepSchema(),
+					"description": "Alias for steps: ordered sequence of browser actions to execute.",
 				},
 				"vision": map[string]any{
 					"type":        "boolean",
@@ -306,14 +363,14 @@ func registerDesktopTools(server *sdk.Server, backend DesktopBackend) {
 				"steps": map[string]any{
 					"type":        "array",
 					"minItems":    1,
-					"items":       actionStepSchema(),
-					"description": "Ordered sequence of actions to execute.",
+					"items":       desktopActionStepSchema(),
+					"description": "Ordered sequence of desktop GUI actions to execute.",
 				},
 				"actions": map[string]any{
 					"type":        "array",
 					"minItems":    1,
-					"items":       actionStepSchema(),
-					"description": "Alias for steps: ordered sequence of actions to execute.",
+					"items":       desktopActionStepSchema(),
+					"description": "Alias for steps: ordered sequence of desktop GUI actions to execute.",
 				},
 				"vision": map[string]any{
 					"type":        "boolean",
@@ -325,27 +382,47 @@ func registerDesktopTools(server *sdk.Server, backend DesktopBackend) {
 	}, handleScreenAct(backend))
 }
 
-func actionStepSchema() map[string]any {
+func browserActionStepSchema() map[string]any {
+	return actionStepSchemaWithKinds([]string{
+		string(BrowserActClick),
+		string(BrowserActDoubleClick),
+		string(BrowserActRightClick),
+		string(BrowserActHover),
+		string(BrowserActFill),
+		string(BrowserActType),
+		string(BrowserActPress),
+		string(BrowserActSelect),
+		string(BrowserActScroll),
+		string(BrowserActDrag),
+		string(BrowserActNavigate),
+		string(BrowserActEvalJS),
+		string(BrowserActWaitSettle),
+	})
+}
+
+func desktopActionStepSchema() map[string]any {
+	return actionStepSchemaWithKinds([]string{
+		string(cua.ActClick),
+		string(cua.ActDoubleClick),
+		string(cua.ActRightClick),
+		string(cua.ActHover),
+		string(cua.ActFill),
+		string(cua.ActType),
+		string(cua.ActPress),
+		string(cua.ActSelect),
+		string(cua.ActScroll),
+		string(cua.ActDrag),
+		string(cua.ActWaitSettle),
+	})
+}
+
+func actionStepSchemaWithKinds(kinds []string) map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"kind": map[string]any{
 				"type": "string",
-				"enum": []string{
-					string(cua.ActClick),
-					string(cua.ActDoubleClick),
-					string(cua.ActRightClick),
-					string(cua.ActHover),
-					string(cua.ActFill),
-					string(cua.ActType),
-					string(cua.ActPress),
-					string(cua.ActSelect),
-					string(cua.ActScroll),
-					string(cua.ActDrag),
-					string(cua.ActNavigate),
-					string(cua.ActEvalJS),
-					string(cua.ActWaitSettle),
-				},
+				"enum": kinds,
 			},
 			"ref":        map[string]any{"type": "string"},
 			"x":          map[string]any{"type": "integer"},
@@ -467,11 +544,11 @@ func handleBrowserSnapshot(backend BrowserBackend) sdk.ToolHandler {
 }
 
 type browserActArgs struct {
-	TabID      string       `json:"tab_id"`
-	SnapshotID string       `json:"snapshot_id"`
-	Steps      []cua.Action `json:"steps"`
-	Actions    []cua.Action `json:"actions"`
-	Vision     bool         `json:"vision"`
+	TabID      string          `json:"tab_id"`
+	SnapshotID string          `json:"snapshot_id"`
+	Steps      []BrowserAction `json:"steps"`
+	Actions    []BrowserAction `json:"actions"`
+	Vision     bool            `json:"vision"`
 }
 
 func handleBrowserAct(backend BrowserBackend) sdk.ToolHandler {
@@ -487,9 +564,14 @@ func handleBrowserAct(backend BrowserBackend) sdk.ToolHandler {
 		if len(steps) == 0 {
 			return errorResult(fmt.Errorf("browser_act: steps or actions must contain at least one action")), nil
 		}
+		for i, s := range steps {
+			if !s.Kind.Valid() {
+				return errorResult(fmt.Errorf("browser_act: unsupported action kind %q at step %d", s.Kind, i)), nil
+			}
+		}
 
-		res, err := backend.Act(ctx, args.TabID, args.SnapshotID, steps, args.Vision, cua.Hooks{})
-		return actResult(res, args.Vision, err), nil
+		res, err := backend.Act(ctx, args.TabID, args.SnapshotID, steps, args.Vision, BrowserHooks{})
+		return formatActToolResult(res.Completed, res.Interrupted, res.InterruptReason, res.EvalOutput, res.Snapshot, args.Vision, err), nil
 	}
 }
 
@@ -587,6 +669,11 @@ func handleScreenAct(backend DesktopBackend) sdk.ToolHandler {
 		if len(steps) == 0 {
 			return errorResult(fmt.Errorf("screen_act: steps or actions must contain at least one action")), nil
 		}
+		for i, s := range steps {
+			if !s.Kind.Valid() {
+				return errorResult(fmt.Errorf("screen_act: unsupported desktop action kind %q at step %d", s.Kind, i)), nil
+			}
+		}
 		if wid := strings.TrimSpace(args.WindowID); wid != "" {
 			if err := backend.FocusWindow(ctx, wid); err != nil {
 				return errorResult(err), nil
@@ -594,7 +681,7 @@ func handleScreenAct(backend DesktopBackend) sdk.ToolHandler {
 		}
 
 		res, err := backend.Act(ctx, args.SnapshotID, steps, args.Vision, cua.Hooks{})
-		return actResult(res, args.Vision, err), nil
+		return formatActToolResult(res.Completed, res.Interrupted, res.InterruptReason, "", res.Snapshot, args.Vision, err), nil
 	}
 }
 
@@ -649,20 +736,20 @@ func snapshotResult(snap cua.Snapshot, vision bool) *sdk.CallToolResult {
 	return &sdk.CallToolResult{Content: content}
 }
 
-func actResult(res cua.ActResult, vision bool, err error) *sdk.CallToolResult {
+func formatActToolResult(completed int, interrupted bool, interruptReason, evalOutput string, snap cua.Snapshot, vision bool, err error) *sdk.CallToolResult {
 	var b strings.Builder
-	fmt.Fprintf(&b, "completed=%d", res.Completed)
-	if res.Interrupted {
-		fmt.Fprintf(&b, " interrupted=true reason=%q", res.InterruptReason)
+	fmt.Fprintf(&b, "completed=%d", completed)
+	if interrupted {
+		fmt.Fprintf(&b, " interrupted=true reason=%q", interruptReason)
 	}
-	if res.EvalOutput != "" {
-		fmt.Fprintf(&b, " eval_output=%q", res.EvalOutput)
+	if evalOutput != "" {
+		fmt.Fprintf(&b, " eval_output=%q", evalOutput)
 	}
 	if err != nil {
 		fmt.Fprintf(&b, " error=%q", err.Error())
 	}
-	if res.Snapshot.ID != "" || len(res.Snapshot.Elements) > 0 {
-		if snapText := res.Snapshot.Text(); snapText != "" {
+	if snap.ID != "" || len(snap.Elements) > 0 {
+		if snapText := snap.Text(); snapText != "" {
 			b.WriteByte('\n')
 			b.WriteString(snapText)
 		}
@@ -671,10 +758,10 @@ func actResult(res cua.ActResult, vision bool, err error) *sdk.CallToolResult {
 	content := []sdk.Content{
 		&sdk.TextContent{Text: b.String()},
 	}
-	if vision && len(res.Snapshot.JPEG) > 0 {
+	if vision && len(snap.JPEG) > 0 {
 		content = append(content, &sdk.ImageContent{
 			MIMEType: "image/jpeg",
-			Data:     res.Snapshot.JPEG,
+			Data:     snap.JPEG,
 		})
 	}
 	return &sdk.CallToolResult{

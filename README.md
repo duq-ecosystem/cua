@@ -151,7 +151,7 @@ args = ["--browser-mode", "managed", "--desktop=false"]
 | `screen_snapshot` | Capture native AXTree and optional cropped/marked JPEG | `window_id`, `vision`, `marks`, `crop` (`{x,y,w,h}`), `max_edge` |
 | `screen_act` | Execute desktop mouse/keyboard batch with drift guard | `window_id`, `snapshot_id`, `steps` (alias `actions`), `vision` |
 
-Supported `kind` values in `steps`: `click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press`, `select`, `scroll`, `drag`, `navigate`, `eval_js`, `wait_settle` (`navigate` and `eval_js` are browser-only).
+Supported `kind` values in `steps`: `click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press`, `select`, `scroll`, `drag`, `wait_settle` (11 universal GUI primitives on both `browser_act` and `screen_act`), plus `navigate` and `eval_js` on `browser_act`.
 
 ## Quickstart 2: Go library
 
@@ -204,12 +204,12 @@ func main() {
 	fmt.Println(snap.Text())
 
 	var paused atomic.Bool
-	res, err := eng.Act(ctx, tab.ID, snap.ID, []cua.Action{
-		{Kind: cua.ActFill, Ref: "e1", Text: "v2.14.4-rc1"},
-		{Kind: cua.ActClick, Ref: "e2"},
-		{Kind: cua.ActWaitSettle, TimeoutMs: 1500},
-	}, true, cua.Hooks{
-		OnStep: func(index int, act cua.Action, bounds *cua.Rect) {
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []browser.Action{
+		{Kind: browser.ActFill, Ref: "e1", Text: "v2.14.4-rc1"},
+		{Kind: browser.ActClick, Ref: "e2"},
+		{Kind: browser.ActWaitSettle, TimeoutMs: 1500},
+	}, true, browser.Hooks{
+		OnStep: func(index int, act browser.Action, bounds *cua.Rect) {
 			log.Printf("step=%d kind=%s ref=%s bounds=%+v", index, act.Kind, act.Ref, bounds)
 		},
 		ShouldInterrupt: func() (string, bool) {
@@ -269,9 +269,9 @@ To embed the MCP tools in an existing Go process, pass `cuamcp.BrowserBackend` a
 
 | Path | Contents |
 |---|---|
-| `cua.go`, `som.go`, `font5x7.go` | Core types (`Rect`, `Element`, `Snapshot`, `Action`, `ActResult`, `Hooks`), `Snapshot.Text()`, and pure-Go `RenderMarks` renderer |
-| `browser/` | Chromium CDP engine (`ModeManaged`, `ModeAttach`), `DevToolsActivePort` discovery, AXTree pruning, event-driven `waitSettle` |
-| `desktop/` | Platform desktop drivers (`Open`), `CursorDriftGuard`, Linux X11/Wayland/`AT-SPI2`, Windows COM `IUIAutomation`/GDI/`SendInput` |
+| `cua.go`, `som.go`, `font5x7.go` | Universal GUI primitives (`Rect`, `Element`, `Snapshot`, `Action`, `ActResult`, `Hooks`), `Snapshot.Text()`, and pure-Go `RenderMarks` renderer |
+| `browser/` | Chromium CDP engine (`ModeManaged`, `ModeAttach`), browser actions (`ActNavigate`, `ActEvalJS`), `DevToolsActivePort` discovery, AXTree pruning, event-driven `waitSettle` |
+| `desktop/` | Platform desktop drivers (`Open`, `OpenWithConfig`), `CursorDriftGuard`, Linux X11/Wayland/`AT-SPI2`, Windows COM `IUIAutomation`/GDI/`SendInput` |
 | `mcp/` | Transport-agnostic MCP server (`NewServer`) registering `browser_*` and `screen_*` tools |
 | `cmd/cua-mcp/` | Standalone stdio MCP binary wiring `cua/browser`, lazy `cua/desktop`, and `cua/mcp` |
 
