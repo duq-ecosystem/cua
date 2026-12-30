@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
 )
@@ -33,18 +34,19 @@ type Config struct {
 type Engine struct {
 	cfg Config
 
-	mu            sync.Mutex
-	baseCtx       context.Context
-	baseCancel    context.CancelFunc
-	allocCtx      context.Context
-	allocCancel   context.CancelFunc
-	browserCtx    context.Context
-	browserCancel context.CancelFunc
-	started       bool
-	closed        bool
-	starting      chan struct{}
-	activeTabID   string
-	tabs          map[string]*tabSession
+	mu                sync.Mutex
+	baseCtx           context.Context
+	baseCancel        context.CancelFunc
+	allocCtx          context.Context
+	allocCancel       context.CancelFunc
+	browserCtx        context.Context
+	browserCancel     context.CancelFunc
+	started           bool
+	closed            bool
+	starting          chan struct{}
+	bootstrapTargetID string
+	activeTabID       string
+	tabs              map[string]*tabSession
 
 	snapSeq atomic.Uint64
 }
@@ -102,6 +104,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 			}
 			clear(e.tabs)
 			e.activeTabID = ""
+			e.bootstrapTargetID = ""
 			staleBrowserCancel = e.browserCancel
 			staleAllocCancel = e.allocCancel
 			e.browserCtx = nil
@@ -130,7 +133,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 			staleAllocCancel()
 		}
 
-		allocCtx, allocCancel, browserCtx, browserCancel, startErr := startBrowserSession(callerCtx, baseCtx, cfg, attach)
+		allocCtx, allocCancel, browserCtx, browserCancel, bootstrapID, startErr := startBrowserSession(callerCtx, baseCtx, cfg, attach)
 
 		e.mu.Lock()
 		e.starting = nil
@@ -153,6 +156,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 		e.allocCancel = allocCancel
 		e.browserCtx = browserCtx
 		e.browserCancel = browserCancel
+		e.bootstrapTargetID = bootstrapID
 		e.started = true
 		e.mu.Unlock()
 		return browserCtx, nil
@@ -164,6 +168,7 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 	allocCancel context.CancelFunc,
 	browserCtx context.Context,
 	browserCancel context.CancelFunc,
+	bootstrapTargetID string,
 	err error,
 ) {
 	if attach {
@@ -171,12 +176,12 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 		wsURL, err := resolveAttachEndpoint(attachCtx, cfg)
 		attachCancel()
 		if err != nil {
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, nil, "", err
 		}
 		allocCtx, allocCancel = remote.NewAllocator(baseCtx, wsURL)
 		browserCtx, browserCancel = chromedp.NewContext(allocCtx, chromedp.WithDetachOnCancel())
 	} else {
-		execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+6)
+		execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+7)
 		execOpts = append(execOpts, chromedp.DefaultExecAllocatorOptions[:]...)
 		if !cfg.Headless {
 			execOpts = append(execOpts, chromedp.VisibleWindow)
@@ -185,6 +190,7 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 			chromedp.NoSandbox,
 			chromedp.DisableGPU,
 			chromedp.Flag("disable-dev-shm-usage", true),
+			chromedp.Flag("force-renderer-accessibility", true),
 			chromedp.WindowSize(defaultViewportW, defaultViewportH),
 		)
 		if cfg.BinaryPath != "" {
@@ -201,15 +207,110 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 		browserCancel()
 		allocCancel()
 	}, func() error {
-		_, err := chromedp.Targets(browserCtx)
-		return err
+		infos, err := chromedp.Targets(browserCtx)
+		if err != nil {
+			return err
+		}
+		if attach {
+			return nil
+		}
+		for _, info := range infos {
+			if info != nil && info.Type == "page" && info.TargetID != "" {
+				bootstrapTargetID = string(info.TargetID)
+				return nil
+			}
+		}
+		id, err := waitFirstPageTarget(browserCtx)
+		if err != nil {
+			return err
+		}
+		bootstrapTargetID = id
+		return nil
 	}); err != nil {
 		browserCancel()
 		allocCancel()
-		return nil, nil, nil, nil, fmt.Errorf("browser: start session: %w", err)
+		return nil, nil, nil, nil, "", fmt.Errorf("browser: start session: %w", err)
 	}
 
-	return allocCtx, allocCancel, browserCtx, browserCancel, nil
+	return allocCtx, allocCancel, browserCtx, browserCancel, bootstrapTargetID, nil
+}
+
+func waitFirstPageTarget(browserCtx context.Context) (string, error) {
+	ch := make(chan string, 1)
+	lctx, lcancel := context.WithCancel(browserCtx)
+	defer lcancel()
+
+	if err := chromedp.ListenBrowser(lctx, func(ev any) {
+		var info *target.Info
+		switch e := ev.(type) {
+		case *target.EventTargetCreated:
+			info = e.TargetInfo
+		case *target.EventTargetInfoChanged:
+			info = e.TargetInfo
+		default:
+			return
+		}
+		if info != nil && info.Type == "page" && info.TargetID != "" {
+			select {
+			case ch <- string(info.TargetID):
+			default:
+			}
+		}
+	}); err != nil {
+		return "", err
+	}
+
+	if _, err := chromedp.CallBrowser(lctx, target.SetDiscoverTargets, target.SetDiscoverTargetsParams{
+		Discover: true,
+	}); err != nil {
+		return "", err
+	}
+
+	select {
+	case <-lctx.Done():
+		return "", lctx.Err()
+	case id := <-ch:
+		return id, nil
+	}
+}
+
+func (e *Engine) stopSessionIfCurrent(browserCtx context.Context) {
+	e.mu.Lock()
+	if e.closed || !e.started || e.browserCtx != browserCtx {
+		e.mu.Unlock()
+		return
+	}
+	if browserCtx.Err() == nil && len(e.tabs) > 0 {
+		e.mu.Unlock()
+		return
+	}
+	tabs := make([]*tabSession, 0, len(e.tabs))
+	for _, ts := range e.tabs {
+		tabs = append(tabs, ts)
+	}
+	clear(e.tabs)
+	e.activeTabID = ""
+	e.bootstrapTargetID = ""
+	browserCancel := e.browserCancel
+	allocCancel := e.allocCancel
+	e.browserCtx = nil
+	e.browserCancel = nil
+	e.allocCtx = nil
+	e.allocCancel = nil
+	e.started = false
+	e.mu.Unlock()
+
+	for _, ts := range tabs {
+		if ts.cancel != nil {
+			ts.cancel()
+		}
+	}
+	if browserCancel != nil {
+		browserCancel()
+	}
+	if allocCancel != nil {
+		allocCancel()
+	}
 }
 
 // Close shuts down the browser engine, terminating managed processes or detaching cleanly from attached browsers.
@@ -226,6 +327,7 @@ func (e *Engine) Close() error {
 	}
 	clear(e.tabs)
 	e.activeTabID = ""
+	e.bootstrapTargetID = ""
 	browserCancel := e.browserCancel
 	allocCancel := e.allocCancel
 	baseCancel := e.baseCancel

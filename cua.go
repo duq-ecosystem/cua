@@ -94,10 +94,11 @@ const (
 	ActSelect      ActionKind = "select"
 	ActScroll      ActionKind = "scroll"
 	ActDrag        ActionKind = "drag"
+	ActWait        ActionKind = "wait"
 	ActWaitSettle  ActionKind = "wait_settle"
 )
 
-// Valid reports whether k is one of the 11 universal GUI action primitives.
+// Valid reports whether k is one of the 12 universal GUI action primitives.
 func (k ActionKind) Valid() bool {
 	switch k {
 	case ActClick,
@@ -110,6 +111,7 @@ func (k ActionKind) Valid() bool {
 		ActSelect,
 		ActScroll,
 		ActDrag,
+		ActWait,
 		ActWaitSettle:
 		return true
 	default:

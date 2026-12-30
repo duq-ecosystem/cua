@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,8 +38,13 @@ const (
 	atspiStateBitShowing   uint = 25
 	atspiStateBitVisible   uint = 30
 
-	maxATSPIDepth = 24
+	maxATSPIDepth = 64
 	maxATSPINodes = 2500
+
+	atspiActivationWindow        = 2 * time.Second
+	atspiActivationWarmupTimeout = 800 * time.Millisecond
+	atspiActivationPollStep      = 100 * time.Millisecond
+	atspiActivationQuietWindow   = 50 * time.Millisecond
 )
 
 type atspiObjRef struct {
@@ -64,13 +71,36 @@ type atspiNodeInfo struct {
 
 type atspiClient struct {
 	env func(string) (string, bool)
+	now func() time.Time
 
-	mu   sync.Mutex
-	conn *dbus.Conn
+	mu          sync.Mutex
+	conn        *dbus.Conn
+	activatedAt time.Time
 }
 
 func newATSPIClient(env func(string) (string, bool)) *atspiClient {
-	return &atspiClient{env: env}
+	return &atspiClient{
+		env: env,
+		now: time.Now,
+	}
+}
+
+func (c *atspiClient) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *atspiClient) recentlyActivated() bool {
+	c.mu.Lock()
+	at := c.activatedAt
+	c.mu.Unlock()
+	if at.IsZero() {
+		return false
+	}
+	d := c.currentTime().Sub(at)
+	return d >= 0 && d < atspiActivationWindow
 }
 
 func (c *atspiClient) Close() error {
@@ -103,15 +133,15 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 		}
 	}
 
+	newlyActivated := false
 	if addr == "" {
 		sessionConn, err := connectSessionDBus(c.env)
 		if err != nil {
 			return nil, err
 		}
-		busObj := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus")
-		_ = busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "IsEnabled", dbus.MakeVariant(true)).Err
+		newlyActivated = enableA11yStatus(ctx, sessionConn)
 		var resolved string
-		callErr := busObj.
+		callErr := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus").
 			CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).
 			Store(&resolved)
 		_ = sessionConn.Close()
@@ -122,6 +152,9 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 		if addr == "" {
 			return nil, errors.New("cua/desktop: empty AT-SPI2 bus address")
 		}
+	} else if sessionConn, err := connectConfiguredSessionDBus(c.env); err == nil && sessionConn != nil {
+		newlyActivated = enableA11yStatus(ctx, sessionConn)
+		_ = sessionConn.Close()
 	}
 
 	conn, err := dbus.Connect(addr)
@@ -129,13 +162,54 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 		return nil, err
 	}
 	c.conn = conn
+	if newlyActivated {
+		c.activatedAt = c.currentTime()
+	}
 	return conn, nil
 }
 
+// enableA11yStatus sets both IsEnabled and ScreenReaderEnabled to true on org.a11y.Status
+// so Chromium, Chrome, and Electron enable full web-contents AT-SPI2 trees. It reports
+// whether ScreenReaderEnabled transitioned from false to true.
+func enableA11yStatus(ctx context.Context, sessionConn *dbus.Conn) bool {
+	busObj := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus")
+	wasScreenReader := false
+	var prev dbus.Variant
+	if err := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.a11y.Status", "ScreenReaderEnabled").Store(&prev); err == nil {
+		wasScreenReader, _ = prev.Value().(bool)
+	}
+	_ = busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "IsEnabled", dbus.MakeVariant(true)).Err
+	err := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "ScreenReaderEnabled", dbus.MakeVariant(true)).Err
+	return !wasScreenReader && err == nil
+}
+
+func connectConfiguredSessionDBus(env func(string) (string, bool)) (*dbus.Conn, error) {
+	if env == nil {
+		return nil, nil
+	}
+	if addr, ok := env("DBUS_SESSION_BUS_ADDRESS"); ok {
+		trimmed := strings.TrimSpace(addr)
+		if trimmed == "" {
+			return nil, nil
+		}
+		return dbus.Connect(trimmed)
+	}
+	if runtimeDir, ok := env("XDG_RUNTIME_DIR"); ok && strings.TrimSpace(runtimeDir) != "" {
+		busSock := filepath.Join(strings.TrimSpace(runtimeDir), "bus")
+		if info, err := os.Stat(busSock); err == nil && info.Mode()&os.ModeSocket != 0 {
+			return dbus.Connect("unix:path=" + busSock)
+		}
+	}
+	return nil, nil
+}
+
 func connectSessionDBus(env func(string) (string, bool)) (*dbus.Conn, error) {
+	if conn, err := connectConfiguredSessionDBus(env); conn != nil || err != nil {
+		return conn, err
+	}
 	if env != nil {
-		if addr, ok := env("DBUS_SESSION_BUS_ADDRESS"); ok && strings.TrimSpace(addr) != "" {
-			return dbus.Connect(strings.TrimSpace(addr))
+		if addr, ok := env("DBUS_SESSION_BUS_ADDRESS"); ok && strings.TrimSpace(addr) == "" {
+			return nil, errors.New("cua/desktop: empty DBUS_SESSION_BUS_ADDRESS")
 		}
 	}
 	return dbus.ConnectSessionBus()
@@ -146,6 +220,31 @@ func (c *atspiClient) elements(ctx context.Context, windowID string, targetBound
 	if err != nil {
 		return nil, err
 	}
+	out, err := c.walkElements(ctx, conn, windowID, targetBounds)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) <= 1 && c.recentlyActivated() {
+		deadline := c.currentTime().Add(atspiActivationWarmupTimeout)
+		for len(out) <= 1 && c.currentTime().Before(deadline) {
+			remaining := min(atspiActivationPollStep, time.Until(deadline))
+			if remaining <= 0 {
+				break
+			}
+			if werr := c.waitActivationSettle(ctx, conn, remaining); werr != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var walkErr error
+			out, walkErr = c.walkElements(ctx, conn, windowID, targetBounds)
+			if walkErr != nil {
+				return nil, walkErr
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *atspiClient) walkElements(ctx context.Context, conn *dbus.Conn, windowID string, targetBounds *cua.Rect) ([]rawElement, error) {
 
 	startRef := atspiObjRef{Name: atspiRegistryDest, Path: atspiRootPath}
 	startIsRoot := true
@@ -261,7 +360,8 @@ func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
 				continue
 			}
 			role := strings.ToLower(strings.TrimSpace(getATSPIRoleName(ctx, conn, child)))
-			if !isATSPITopLevelWindowRole(role) {
+			title := strings.TrimSpace(getATSPIStringProp(ctx, conn, child, atspiIfaceAccessible, "Name"))
+			if !isATSPITopLevelWindowRole(role, title) {
 				continue
 			}
 			states, err := getATSPIStates(ctx, conn, child)
@@ -272,7 +372,6 @@ func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
 			if err != nil || bounds.W <= 0 || bounds.H <= 0 {
 				continue
 			}
-			title := strings.TrimSpace(getATSPIStringProp(ctx, conn, child, atspiIfaceAccessible, "Name"))
 			focused := hasATSPIState(states, atspiStateBitFocused) || hasATSPIState(states, atspiStateBitActive)
 			wins = append(wins, Window{
 				ID:      formatATSPIWindowID(child.Name, child.Path),
@@ -320,6 +419,79 @@ func (c *atspiClient) focusWindow(ctx context.Context, id string) error {
 		return fmt.Errorf("cua/desktop: AT-SPI2 GrabFocus refused for window %q", id)
 	}
 	return nil
+}
+
+func (c *atspiClient) waitActivation(ctx context.Context) error {
+	conn, err := c.connection(ctx)
+	if err != nil {
+		return err
+	}
+	return c.waitActivationSettle(ctx, conn, atspiActivationWarmupTimeout)
+}
+
+func (c *atspiClient) waitActivationSettle(ctx context.Context, conn *dbus.Conn, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return nil
+	}
+
+	sigCh := make(chan *dbus.Signal, 32)
+	conn.Signal(sigCh)
+	defer conn.RemoveSignal(sigCh)
+
+	for _, iface := range []string{"org.a11y.atspi.Event.Object", "org.a11y.atspi.Event.Window"} {
+		matchOpts := []dbus.MatchOption{dbus.WithMatchInterface(iface)}
+		if err := conn.AddMatchSignalContext(ctx, matchOpts...); err != nil {
+			return err
+		}
+		defer func(opts []dbus.MatchOption) {
+			_ = conn.RemoveMatchSignalContext(context.Background(), opts...)
+		}(matchOpts)
+	}
+
+	quiet := min(atspiActivationQuietWindow, max(time.Millisecond, timeout/4))
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+
+	var quietCh <-chan time.Time
+	var quietTimer *time.Timer
+	defer func() {
+		if quietTimer != nil {
+			quietTimer.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return nil
+		case <-quietCh:
+			return nil
+		case sig, ok := <-sigCh:
+			if !ok {
+				return errors.New("cua/desktop: AT-SPI2 D-Bus connection closed")
+			}
+			if sig == nil || !strings.HasPrefix(sig.Name, "org.a11y.atspi.Event.") {
+				continue
+			}
+			if quietTimer == nil {
+				quietTimer = time.NewTimer(quiet)
+				quietCh = quietTimer.C
+			} else {
+				if !quietTimer.Stop() {
+					select {
+					case <-quietTimer.C:
+					default:
+					}
+				}
+				quietTimer.Reset(quiet)
+			}
+		}
+	}
 }
 
 func (c *atspiClient) waitSettle(ctx context.Context, timeout time.Duration) error {
@@ -414,12 +586,13 @@ func (c *atspiClient) readNodeInfo(ctx context.Context, conn *dbus.Conn, ref ats
 		return info, nil
 	}
 
-	ifaces := getATSPIInterfaces(ctx, conn, ref)
 	info.Role = getATSPIRoleName(ctx, conn, ref)
 	info.Name = getATSPIStringProp(ctx, conn, ref, atspiIfaceAccessible, "Name")
-	if atspiSupportsInterface(ifaces, atspiIfaceAction) {
-		info.NActions = int(getATSPIInt32Prop(ctx, conn, ref, atspiIfaceAction, "NActions"))
+	// Unnamed layout containers are pruned during traversal; skip Component/Value queries on them.
+	if isATSPIContainerRole(info.Role) && strings.TrimSpace(info.Name) == "" {
+		return info, nil
 	}
+	ifaces := getATSPIInterfaces(ctx, conn, ref)
 	if atspiSupportsInterface(ifaces, atspiIfaceComponent) {
 		if bounds, err := getATSPIExtents(ctx, conn, ref); err == nil {
 			info.Bounds = bounds
@@ -532,17 +705,6 @@ func getATSPIStringProp(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, i
 	return s
 }
 
-func getATSPIInt32Prop(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, iface, prop string) int32 {
-	var v dbus.Variant
-	if err := conn.Object(ref.Name, ref.Path).
-		CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, iface, prop).
-		Store(&v); err != nil {
-		return 0
-	}
-	n, _ := variantToInt32(v)
-	return n
-}
-
 func getATSPIValue(ctx context.Context, conn *dbus.Conn, ref atspiObjRef, rawRole string, ifaces []string) string {
 	role := strings.ToLower(strings.TrimSpace(rawRole))
 	if isATSPITextRole(role) && atspiSupportsInterface(ifaces, atspiIfaceText) {
@@ -588,7 +750,7 @@ func shouldKeepATSPINode(n atspiNodeInfo) (keep bool, traverseChildren bool) {
 		return false, false
 	}
 	name := strings.TrimSpace(n.Name)
-	if isATSPIContainerRole(n.Role) && name == "" && n.NActions <= 0 {
+	if isATSPIContainerRole(n.Role) && name == "" && strings.TrimSpace(n.Value) == "" {
 		return false, true
 	}
 	if n.Bounds.W <= 0 || n.Bounds.H <= 0 {
@@ -643,10 +805,13 @@ func isATSPIContainerRole(rawRole string) bool {
 	}
 }
 
-func isATSPITopLevelWindowRole(role string) bool {
+func isATSPITopLevelWindowRole(role, title string) bool {
 	switch role {
 	case "frame", "window", "dialog", "alert":
 		return true
+	case "filler":
+		// Qt5/Qt6 exposes QMainWindow/QWidget top-level windows under application as titled filler nodes.
+		return title != ""
 	default:
 		return false
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
@@ -40,15 +41,68 @@ type tabSession struct {
 	snapshots    map[string]map[string]nodeEntry
 }
 
+func (e *Engine) activeBrowserSession(callerCtx context.Context) (context.Context, bool, error) {
+	if e.isAttachMode() {
+		browserCtx, err := e.ensureStarted(callerCtx)
+		if err != nil {
+			return nil, false, err
+		}
+		return browserCtx, true, nil
+	}
+
+	for {
+		if err := callerCtx.Err(); err != nil {
+			return nil, false, err
+		}
+
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return nil, false, errors.New("browser: engine is closed")
+		}
+		if waitCh := e.starting; waitCh != nil {
+			baseCtx := e.baseCtx
+			e.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-callerCtx.Done():
+				return nil, false, callerCtx.Err()
+			case <-baseCtx.Done():
+				return nil, false, errors.New("browser: engine is closed")
+			}
+		}
+		if !e.started || e.browserCtx == nil {
+			e.mu.Unlock()
+			return nil, false, nil
+		}
+		browserCtx := e.browserCtx
+		if browserCtx.Err() != nil {
+			e.mu.Unlock()
+			e.stopSessionIfCurrent(browserCtx)
+			return nil, false, nil
+		}
+		e.mu.Unlock()
+		return browserCtx, true, nil
+	}
+}
+
 // Tabs returns all currently open browser page tabs.
 func (e *Engine) Tabs(ctx context.Context) ([]Tab, error) {
-	browserCtx, err := e.ensureStarted(ctx)
+	browserCtx, running, err := e.activeBrowserSession(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if !running {
+		return []Tab{}, nil
 	}
 
 	e.mu.Lock()
 	activeID := e.activeTabID
+	unclaimedBootstrapID := ""
+	if !e.isAttachMode() && e.browserCtx == browserCtx && len(e.tabs) == 0 && e.bootstrapTargetID != "" {
+		unclaimedBootstrapID = e.bootstrapTargetID
+	}
 	e.mu.Unlock()
 
 	opCtx, cancel := deriveOpContext(browserCtx, ctx)
@@ -56,6 +110,10 @@ func (e *Engine) Tabs(ctx context.Context) ([]Tab, error) {
 
 	infos, err := chromedp.Targets(opCtx)
 	if err != nil {
+		if !e.isAttachMode() && browserCtx.Err() != nil && ctx.Err() == nil {
+			e.stopSessionIfCurrent(browserCtx)
+			return []Tab{}, nil
+		}
 		return nil, fmt.Errorf("browser: list targets: %w", err)
 	}
 
@@ -66,6 +124,9 @@ func (e *Engine) Tabs(ctx context.Context) ([]Tab, error) {
 			continue
 		}
 		id := string(info.TargetID)
+		if unclaimedBootstrapID != "" && id == unclaimedBootstrapID {
+			continue
+		}
 		isActive := activeID != "" && id == activeID
 		if isActive {
 			foundActive = true
@@ -92,9 +153,42 @@ func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
 
 	attach := e.isAttachMode()
 
+	var candidateBootstrapID string
+	if !attach {
+		e.mu.Lock()
+		if !e.closed && e.browserCtx == browserCtx && e.bootstrapTargetID != "" {
+			if _, claimed := e.tabs[e.bootstrapTargetID]; !claimed {
+				candidateBootstrapID = e.bootstrapTargetID
+			}
+			e.bootstrapTargetID = ""
+		}
+		e.mu.Unlock()
+	}
+
+	reuseBootstrap := false
+	if candidateBootstrapID != "" {
+		checkCtx, checkCancel := deriveOpContext(browserCtx, ctx)
+		infos, tgtErr := chromedp.Targets(checkCtx)
+		checkCancel()
+		if tgtErr != nil {
+			return Tab{}, fmt.Errorf("browser: open tab: %w", tgtErr)
+		}
+		for _, info := range infos {
+			if info != nil && info.Type == "page" && string(info.TargetID) == candidateBootstrapID {
+				u := strings.TrimSpace(info.URL)
+				if u == "" || u == "about:blank" {
+					reuseBootstrap = true
+				}
+				break
+			}
+		}
+	}
+
 	var ctxOpts []chromedp.ContextOption
 	if attach {
 		ctxOpts = append(ctxOpts, chromedp.WithDetachOnCancel(), chromedp.WithNewWindow(false))
+	} else if reuseBootstrap {
+		ctxOpts = append(ctxOpts, chromedp.WithTargetID(target.ID(candidateBootstrapID)))
 	}
 	tabCtx, tabCancel := chromedp.NewContext(browserCtx, ctxOpts...)
 
@@ -135,6 +229,14 @@ func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
 	opCtx, opCancel := deriveOpContext(ts.ctx, ctx)
 	defer opCancel()
 
+	if reuseBootstrap {
+		if _, err := chromedp.CallBrowser(opCtx, target.ActivateTarget, target.ActivateTargetParams{
+			TargetID: target.ID(tabID),
+		}); err != nil && opCtx.Err() != nil {
+			return Tab{}, fmt.Errorf("browser: activate tab %s: %w", tabID, err)
+		}
+	}
+
 	if targetURL := strings.TrimSpace(rawURL); targetURL != "" && targetURL != "about:blank" {
 		if err := chromedp.Do(opCtx, chromedp.Navigate(targetURL)); err != nil {
 			return Tab{}, fmt.Errorf("browser: navigate %q: %w", targetURL, err)
@@ -163,9 +265,12 @@ func (e *Engine) ActivateTab(ctx context.Context, tabID string) error {
 	if strings.TrimSpace(tabID) == "" {
 		return errors.New("browser: empty tab ID")
 	}
-	browserCtx, err := e.ensureStarted(ctx)
+	browserCtx, running, err := e.activeBrowserSession(ctx)
 	if err != nil {
 		return err
+	}
+	if !running {
+		return fmt.Errorf("browser: activate tab %s: tab not found", tabID)
 	}
 
 	opCtx, cancel := deriveOpContext(browserCtx, ctx)
@@ -188,9 +293,12 @@ func (e *Engine) CloseTab(ctx context.Context, tabID string) error {
 	if strings.TrimSpace(tabID) == "" {
 		return errors.New("browser: empty tab ID")
 	}
-	browserCtx, err := e.ensureStarted(ctx)
+	browserCtx, running, err := e.activeBrowserSession(ctx)
 	if err != nil {
 		return err
+	}
+	if !running {
+		return fmt.Errorf("browser: close tab %s: tab not found", tabID)
 	}
 
 	e.mu.Lock()
@@ -200,13 +308,15 @@ func (e *Engine) CloseTab(ctx context.Context, tabID string) error {
 	if e.activeTabID == tabID {
 		e.activeTabID = ""
 	}
+	if e.bootstrapTargetID == tabID {
+		e.bootstrapTargetID = ""
+	}
 	e.mu.Unlock()
 
-	if ts != nil {
-		ts.cancel()
-	}
-
-	if ts == nil || attach {
+	if attach {
+		if ts != nil {
+			ts.cancel()
+		}
 		opCtx, cancel := deriveOpContext(browserCtx, ctx)
 		defer cancel()
 
@@ -215,8 +325,112 @@ func (e *Engine) CloseTab(ctx context.Context, tabID string) error {
 		}); err != nil {
 			return fmt.Errorf("browser: close tab %s: %w", tabID, err)
 		}
+		waitTargetClosed(opCtx, target.ID(tabID))
+		return nil
+	}
+
+	if ts != nil {
+		ts.cancel()
+	}
+
+	if browserCtx.Err() != nil {
+		e.stopSessionIfCurrent(browserCtx)
+		return ctx.Err()
+	}
+
+	opCtx, cancel := deriveOpContext(browserCtx, ctx)
+	defer cancel()
+
+	needExplicitClose := ts == nil
+	var infos []*target.Info
+	if !needExplicitClose {
+		var listErr error
+		infos, listErr = chromedp.Targets(opCtx)
+		if listErr != nil {
+			if browserCtx.Err() != nil && ctx.Err() == nil {
+				e.stopSessionIfCurrent(browserCtx)
+				return nil
+			}
+			return fmt.Errorf("browser: close tab %s: %w", tabID, listErr)
+		}
+		needExplicitClose = hasPageTarget(infos, target.ID(tabID))
+	}
+
+	if needExplicitClose {
+		if _, err := chromedp.CallBrowser(opCtx, target.CloseTarget, target.CloseTargetParams{
+			TargetID: target.ID(tabID),
+		}); err != nil {
+			if browserCtx.Err() != nil && ctx.Err() == nil {
+				e.stopSessionIfCurrent(browserCtx)
+				return nil
+			}
+			return fmt.Errorf("browser: close tab %s: %w", tabID, err)
+		}
+		waitTargetClosed(opCtx, target.ID(tabID))
+		var listErr error
+		infos, listErr = chromedp.Targets(opCtx)
+		if listErr != nil {
+			if browserCtx.Err() != nil && ctx.Err() == nil {
+				e.stopSessionIfCurrent(browserCtx)
+				return nil
+			}
+			return ctx.Err()
+		}
+	}
+
+	e.mu.Lock()
+	bootstrapID := ""
+	if e.browserCtx == browserCtx && e.bootstrapTargetID != "" {
+		if _, claimed := e.tabs[e.bootstrapTargetID]; !claimed {
+			bootstrapID = e.bootstrapTargetID
+		}
+	}
+	e.mu.Unlock()
+
+	remainingPages := 0
+	for _, info := range infos {
+		if info == nil || info.Type != "page" {
+			continue
+		}
+		id := string(info.TargetID)
+		if id == tabID || (bootstrapID != "" && id == bootstrapID) {
+			continue
+		}
+		remainingPages++
+	}
+	if remainingPages == 0 {
+		e.stopSessionIfCurrent(browserCtx)
 	}
 	return nil
+}
+
+func hasPageTarget(infos []*target.Info, id target.ID) bool {
+	for _, info := range infos {
+		if info != nil && info.Type == "page" && info.TargetID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func waitTargetClosed(opCtx context.Context, id target.ID) {
+	waitCtx, cancel := context.WithTimeout(opCtx, 500*time.Millisecond)
+	defer cancel()
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		infos, err := chromedp.Targets(waitCtx)
+		if err != nil || !hasPageTarget(infos, id) {
+			return
+		}
+		select {
+		case <-waitCtx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // Snapshot captures the pruned accessibility tree and optional Set-of-Marks JPEG screenshot for a tab.
@@ -369,11 +583,17 @@ func (e *Engine) attachExistingTarget(callerCtx, browserCtx context.Context, tar
 		return nil, errors.New("browser: session closed or restarted")
 	}
 	if existing, ok := e.tabs[targetID]; ok && existing.ctx.Err() == nil {
+		if e.bootstrapTargetID == targetID {
+			e.bootstrapTargetID = ""
+		}
 		e.mu.Unlock()
 		tabCancel()
 		return existing, nil
 	}
 	e.tabs[targetID] = ts
+	if e.bootstrapTargetID == targetID {
+		e.bootstrapTargetID = ""
+	}
 	if e.activeTabID == "" {
 		e.activeTabID = targetID
 	}

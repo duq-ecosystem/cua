@@ -26,9 +26,11 @@ const (
 	// beyond which CursorDriftGuard treats cursor movement as physical human takeover.
 	DefaultDriftThresholdPx = 12
 
-	maxCachedSnapshots = 32
-	defaultSettleWait  = 150 * time.Millisecond
-	maxSettleWait      = 30 * time.Second
+	maxCachedSnapshots    = 32
+	defaultExplicitWait   = time.Second
+	defaultSettleWait     = 150 * time.Millisecond
+	maxSettleWait         = 30 * time.Second
+	interruptPollInterval = 50 * time.Millisecond
 )
 
 // ErrNoDisplay indicates that no active graphical display session is available.
@@ -454,9 +456,45 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 			effectiveHooks.OnStep(i, step, boundsPtr)
 		}
 
-		if err := d.execStep(ctx, targetWindowID, step, tx, ty, hasTarget, drift); err != nil {
+		interruptReason, interrupted, err := d.execStep(ctx, targetWindowID, step, tx, ty, hasTarget, drift, effectiveHooks.ShouldInterrupt)
+		if err != nil {
 			fresh, _ := d.Snapshot(ctx, freshOpts)
 			return cua.ActResult{Completed: i, Snapshot: fresh}, err
+		}
+		if interrupted {
+			fresh, snapErr := d.Snapshot(ctx, freshOpts)
+			if snapErr != nil {
+				return cua.ActResult{
+					Completed:       i,
+					Interrupted:     true,
+					InterruptReason: interruptReason,
+				}, snapErr
+			}
+			return cua.ActResult{
+				Completed:       i,
+				Interrupted:     true,
+				InterruptReason: interruptReason,
+				Snapshot:        fresh,
+			}, nil
+		}
+	}
+
+	if len(steps) > 0 && effectiveHooks.ShouldInterrupt != nil {
+		if reason, stop := effectiveHooks.ShouldInterrupt(); stop {
+			fresh, snapErr := d.Snapshot(ctx, freshOpts)
+			if snapErr != nil {
+				return cua.ActResult{
+					Completed:       len(steps),
+					Interrupted:     true,
+					InterruptReason: reason,
+				}, snapErr
+			}
+			return cua.ActResult{
+				Completed:       len(steps),
+				Interrupted:     true,
+				InterruptReason: reason,
+				Snapshot:        fresh,
+			}, nil
 		}
 	}
 
@@ -470,95 +508,112 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 	}, nil
 }
 
-func (d *driver) execStep(ctx context.Context, targetWindowID string, step cua.Action, tx, ty int, hasTarget bool, drift *CursorDriftGuard) error {
+func (d *driver) execStep(
+	ctx context.Context,
+	targetWindowID string,
+	step cua.Action,
+	tx, ty int,
+	hasTarget bool,
+	drift *CursorDriftGuard,
+	shouldInterrupt func() (string, bool),
+) (string, bool, error) {
 	switch step.Kind {
 	case cua.ActClick:
 		if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
-			return err
+			return "", false, err
 		}
 		drift.Record(tx, ty)
-		return nil
+		return "", false, nil
 	case cua.ActDoubleClick:
 		if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 2); err != nil {
-			return err
+			return "", false, err
 		}
 		drift.Record(tx, ty)
-		return nil
+		return "", false, nil
 	case cua.ActRightClick:
 		if err := d.backend.ClickMouse(ctx, tx, ty, mouseRight, 1); err != nil {
-			return err
+			return "", false, err
 		}
 		drift.Record(tx, ty)
-		return nil
+		return "", false, nil
 	case cua.ActHover:
 		if err := d.backend.MoveMouse(ctx, tx, ty); err != nil {
-			return err
+			return "", false, err
 		}
 		drift.Record(tx, ty)
-		return nil
+		return "", false, nil
 	case cua.ActDrag:
 		if err := d.backend.DragMouse(ctx, tx, ty, step.ToX, step.ToY); err != nil {
-			return err
+			return "", false, err
 		}
 		drift.Record(step.ToX, step.ToY)
-		return nil
+		return "", false, nil
 	case cua.ActScroll:
 		if err := d.backend.ScrollMouse(ctx, tx, ty, hasTarget, step.DeltaX, step.DeltaY); err != nil {
-			return err
+			return "", false, err
 		}
 		if hasTarget {
 			drift.Record(tx, ty)
 		}
-		return nil
+		return "", false, nil
 	case cua.ActFill:
 		if hasTarget {
 			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
-				return err
+				return "", false, err
 			}
 			drift.Record(tx, ty)
 		}
 		if err := d.backend.PressKey(ctx, "Ctrl+a"); err != nil {
-			return err
+			return "", false, err
 		}
 		if err := d.backend.PressKey(ctx, "BackSpace"); err != nil {
-			return err
+			return "", false, err
 		}
 		if step.Text != "" {
 			if err := d.backend.TypeText(ctx, step.Text); err != nil {
-				return err
+				return "", false, err
 			}
 		}
-		return nil
+		return "", false, nil
 	case cua.ActType:
 		if hasTarget {
 			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
-				return err
+				return "", false, err
 			}
 			drift.Record(tx, ty)
 		}
-		return d.backend.TypeText(ctx, step.Text)
+		return "", false, d.backend.TypeText(ctx, step.Text)
 	case cua.ActPress:
 		if hasTarget {
 			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
-				return err
+				return "", false, err
 			}
 			drift.Record(tx, ty)
 		}
-		return d.backend.PressKey(ctx, step.Key)
+		return "", false, d.backend.PressKey(ctx, step.Key)
 	case cua.ActSelect:
 		if hasTarget {
 			if err := d.backend.ClickMouse(ctx, tx, ty, mouseLeft, 1); err != nil {
-				return err
+				return "", false, err
 			}
 			drift.Record(tx, ty)
 		}
 		if step.Text != "" {
 			if err := d.backend.TypeText(ctx, step.Text); err != nil {
-				return err
+				return "", false, err
 			}
-			return d.backend.PressKey(ctx, "Return")
+			return "", false, d.backend.PressKey(ctx, "Return")
 		}
-		return nil
+		return "", false, nil
+	case cua.ActWait:
+		wait := time.Duration(step.TimeoutMs) * time.Millisecond
+		if wait <= 0 {
+			wait = defaultExplicitWait
+		}
+		if wait > maxSettleWait {
+			wait = maxSettleWait
+		}
+		return waitFixedInterruptible(ctx, wait, interruptPollInterval, shouldInterrupt)
 	case cua.ActWaitSettle:
 		wait := time.Duration(step.TimeoutMs) * time.Millisecond
 		if wait <= 0 {
@@ -567,9 +622,115 @@ func (d *driver) execStep(ctx context.Context, targetWindowID string, step cua.A
 		if wait > maxSettleWait {
 			wait = maxSettleWait
 		}
-		return d.backend.WaitSettle(ctx, targetWindowID, wait)
+		return runInterruptible(ctx, interruptPollInterval, shouldInterrupt, func(stepCtx context.Context) error {
+			return d.backend.WaitSettle(stepCtx, targetWindowID, wait)
+		})
 	default:
-		return fmt.Errorf("cua/desktop: unknown action kind %q", step.Kind)
+		return "", false, fmt.Errorf("cua/desktop: unknown action kind %q", step.Kind)
+	}
+}
+
+func waitFixedInterruptible(
+	ctx context.Context,
+	duration, pollInterval time.Duration,
+	shouldInterrupt func() (string, bool),
+) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if duration <= 0 {
+		if shouldInterrupt != nil {
+			if r, stop := shouldInterrupt(); stop {
+				return r, true, nil
+			}
+		}
+		return "", false, nil
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+
+	if shouldInterrupt == nil || pollInterval <= 0 {
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-timer.C:
+			return "", false, nil
+		}
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-timer.C:
+			if r, stop := shouldInterrupt(); stop {
+				return r, true, nil
+			}
+			return "", false, nil
+		case <-ticker.C:
+			if r, stop := shouldInterrupt(); stop {
+				return r, true, nil
+			}
+		}
+	}
+}
+
+func runInterruptible(
+	ctx context.Context,
+	pollInterval time.Duration,
+	shouldInterrupt func() (string, bool),
+	fn func(context.Context) error,
+) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if shouldInterrupt == nil || pollInterval <= 0 {
+		return "", false, fn(ctx)
+	}
+
+	stepCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fn(stepCtx)
+	}()
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case fnErr := <-done:
+			if ctx.Err() != nil {
+				return "", false, ctx.Err()
+			}
+			if fnErr != nil {
+				return "", false, fnErr
+			}
+			if r, stop := shouldInterrupt(); stop {
+				return r, true, nil
+			}
+			return "", false, nil
+		case <-ctx.Done():
+			cancel()
+			fnErr := <-done
+			if fnErr != nil {
+				return "", false, fnErr
+			}
+			return "", false, ctx.Err()
+		case <-ticker.C:
+			if r, stop := shouldInterrupt(); stop {
+				cancel()
+				if fnErr := <-done; fnErr != nil && ctx.Err() != nil {
+					return "", false, ctx.Err()
+				}
+				return r, true, nil
+			}
+		}
 	}
 }
 

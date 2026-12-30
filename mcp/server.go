@@ -22,7 +22,7 @@ const (
 	DefaultServerName = "cua-mcp"
 
 	// DefaultServerVersion is the implementation version advertised by NewServer when Config.Version is empty.
-	DefaultServerVersion = "0.2.0"
+	DefaultServerVersion = "0.2.1"
 )
 
 // Tab describes a single open browser tab returned by a [BrowserBackend].
@@ -49,7 +49,7 @@ type BrowserSnapshotOptions struct {
 	MaxEdge int `json:"max_edge,omitempty"`
 }
 
-// BrowserActionKind identifies one browser interaction primitive (the 11 universal GUI primitives plus navigate and eval_js).
+// BrowserActionKind identifies one browser interaction primitive (the 12 universal GUI primitives plus navigate and eval_js).
 type BrowserActionKind string
 
 const (
@@ -65,10 +65,11 @@ const (
 	BrowserActDrag        BrowserActionKind = BrowserActionKind(cua.ActDrag)
 	BrowserActNavigate    BrowserActionKind = "navigate"
 	BrowserActEvalJS      BrowserActionKind = "eval_js"
+	BrowserActWait        BrowserActionKind = BrowserActionKind(cua.ActWait)
 	BrowserActWaitSettle  BrowserActionKind = BrowserActionKind(cua.ActWaitSettle)
 )
 
-// Valid reports whether k is one of the 13 supported browser action primitives.
+// Valid reports whether k is one of the 14 supported browser action primitives.
 func (k BrowserActionKind) Valid() bool {
 	if cua.ActionKind(k).Valid() {
 		return true
@@ -383,7 +384,15 @@ func registerDesktopTools(server *sdk.Server, backend DesktopBackend) {
 }
 
 func browserActionStepSchema() map[string]any {
-	return actionStepSchemaWithKinds([]string{
+	return actionStepSchemaWithKinds(browserActionKinds())
+}
+
+func desktopActionStepSchema() map[string]any {
+	return actionStepSchemaWithKinds(screenActionKinds())
+}
+
+func browserActionKinds() []string {
+	return []string{
 		string(BrowserActClick),
 		string(BrowserActDoubleClick),
 		string(BrowserActRightClick),
@@ -396,12 +405,13 @@ func browserActionStepSchema() map[string]any {
 		string(BrowserActDrag),
 		string(BrowserActNavigate),
 		string(BrowserActEvalJS),
+		string(BrowserActWait),
 		string(BrowserActWaitSettle),
-	})
+	}
 }
 
-func desktopActionStepSchema() map[string]any {
-	return actionStepSchemaWithKinds([]string{
+func screenActionKinds() []string {
+	return []string{
 		string(cua.ActClick),
 		string(cua.ActDoubleClick),
 		string(cua.ActRightClick),
@@ -412,8 +422,9 @@ func desktopActionStepSchema() map[string]any {
 		string(cua.ActSelect),
 		string(cua.ActScroll),
 		string(cua.ActDrag),
+		string(cua.ActWait),
 		string(cua.ActWaitSettle),
-	})
+	}
 }
 
 func actionStepSchemaWithKinds(kinds []string) map[string]any {
@@ -421,19 +432,23 @@ func actionStepSchemaWithKinds(kinds []string) map[string]any {
 		"type": "object",
 		"properties": map[string]any{
 			"kind": map[string]any{
-				"type": "string",
-				"enum": kinds,
+				"type":        "string",
+				"enum":        kinds,
+				"description": `Action primitive to execute. Use "wait" for a fixed timed delay of timeout_ms milliseconds, and "wait_settle" for dynamic UI stabilization that returns early once the UI settles (up to timeout_ms).`,
 			},
-			"ref":        map[string]any{"type": "string"},
-			"x":          map[string]any{"type": "integer"},
-			"y":          map[string]any{"type": "integer"},
-			"to_x":       map[string]any{"type": "integer"},
-			"to_y":       map[string]any{"type": "integer"},
-			"text":       map[string]any{"type": "string"},
-			"key":        map[string]any{"type": "string"},
-			"delta_x":    map[string]any{"type": "integer"},
-			"delta_y":    map[string]any{"type": "integer"},
-			"timeout_ms": map[string]any{"type": "integer"},
+			"ref":     map[string]any{"type": "string"},
+			"x":       map[string]any{"type": "integer"},
+			"y":       map[string]any{"type": "integer"},
+			"to_x":    map[string]any{"type": "integer"},
+			"to_y":    map[string]any{"type": "integer"},
+			"text":    map[string]any{"type": "string"},
+			"key":     map[string]any{"type": "string"},
+			"delta_x": map[string]any{"type": "integer"},
+			"delta_y": map[string]any{"type": "integer"},
+			"timeout_ms": map[string]any{
+				"type":        "integer",
+				"description": `Fixed delay in milliseconds for "wait" (defaults to 1000), or maximum stabilization budget in milliseconds for "wait_settle".`,
+			},
 		},
 		"required":             []string{"kind"},
 		"additionalProperties": false,

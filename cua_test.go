@@ -126,10 +126,11 @@ func TestActionKindConstantsAndValid(t *testing.T) {
 		ActSelect:      "select",
 		ActScroll:      "scroll",
 		ActDrag:        "drag",
+		ActWait:        "wait",
 		ActWaitSettle:  "wait_settle",
 	}
-	if len(kinds) != 11 {
-		t.Fatalf("expected 11 distinct universal ActionKind constants, got %d", len(kinds))
+	if len(kinds) != 12 {
+		t.Fatalf("expected 12 distinct universal ActionKind constants, got %d", len(kinds))
 	}
 	for k, want := range kinds {
 		if string(k) != want {

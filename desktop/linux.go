@@ -158,9 +158,21 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 				if w.ID == windowID && w.Bounds.W > 0 && w.Bounds.H > 0 {
 					bounds := w.Bounds
 					targetBounds = &bounds
+					matched := false
 					if atspiWins, aerr := b.atspi.topLevelWindows(ctx); aerr == nil {
 						if matchedID, ok := matchATSPIWindow(w, atspiWins); ok {
 							windowID = matchedID
+							matched = true
+						}
+					}
+					if !matched && b.atspi.recentlyActivated() {
+						if werr := b.atspi.waitActivation(ctx); werr != nil && ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						if atspiWins, aerr := b.atspi.topLevelWindows(ctx); aerr == nil {
+							if matchedID, ok := matchATSPIWindow(w, atspiWins); ok {
+								windowID = matchedID
+							}
 						}
 					}
 					break
@@ -301,8 +313,12 @@ func matchATSPIWindow(target Window, candidates []Window) (string, bool) {
 			absInt(target.Bounds.Y-cand.Bounds.Y) +
 			absInt(target.Bounds.W-cand.Bounds.W) +
 			absInt(target.Bounds.H-cand.Bounds.H)
-		if !matchedMeta && edgeDiff > 128 {
-			continue
+		if !matchedMeta {
+			targetHasMeta := targetTitle != "" || targetApp != ""
+			candHasMeta := candTitle != "" || candApp != ""
+			if (targetHasMeta && candHasMeta) || edgeDiff > 128 {
+				continue
+			}
 		}
 
 		score -= edgeDiff

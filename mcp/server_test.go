@@ -660,6 +660,35 @@ func TestSegregatedActionSchemasAndScreenActRejectsBrowserOnlyKinds(t *testing.T
 	if strings.Contains(screenActSchemaJSON, `"navigate"`) || strings.Contains(screenActSchemaJSON, `"eval_js"`) {
 		t.Fatalf("screen_act schema leaked browser-only actions: %s", screenActSchemaJSON)
 	}
+	for name, schemaJSON := range map[string]string{
+		"browser_act": browserActSchemaJSON,
+		"screen_act":  screenActSchemaJSON,
+	} {
+		if !strings.Contains(schemaJSON, `"wait"`) || !strings.Contains(schemaJSON, `"wait_settle"`) {
+			t.Fatalf("%s schema missing wait/wait_settle: %s", name, schemaJSON)
+		}
+		if !strings.Contains(schemaJSON, "fixed timed delay") || !strings.Contains(schemaJSON, "dynamic UI stabilization") {
+			t.Fatalf("%s schema missing description distinguishing wait vs wait_settle: %s", name, schemaJSON)
+		}
+	}
+
+	// Verify both browser_act and screen_act accept explicit "wait" with timeout_ms.
+	browser.actResult = cuamcp.BrowserActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "b-wait"}}
+	bWaitRes := callTool(t, cs, "browser_act", map[string]any{
+		"steps": []map[string]any{{"kind": "wait", "timeout_ms": 250}},
+	})
+	if bWaitRes.IsError || len(browser.lastActSteps) != 1 || browser.lastActSteps[0].Kind != cuamcp.BrowserActWait || browser.lastActSteps[0].TimeoutMs != 250 {
+		t.Fatalf("browser_act wait failed: isErr=%v steps=%+v", bWaitRes.IsError, browser.lastActSteps)
+	}
+
+	desktop.actResult = cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "d-wait"}}
+	sWaitRes := callTool(t, cs, "screen_act", map[string]any{
+		"steps": []map[string]any{{"kind": "wait", "timeout_ms": 250}},
+	})
+	if sWaitRes.IsError || len(desktop.lastActSteps) != 1 || desktop.lastActSteps[0].Kind != cua.ActWait || desktop.lastActSteps[0].TimeoutMs != 250 {
+		t.Fatalf("screen_act wait failed: isErr=%v steps=%+v", sWaitRes.IsError, desktop.lastActSteps)
+	}
+	desktop.calls = nil
 
 	// Verify raw wire call bypassing client schema validation still rejects browser-only kinds before FocusWindow or Act.
 	for _, badKind := range []string{"navigate", "eval_js", "bogus"} {

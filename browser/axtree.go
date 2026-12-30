@@ -211,7 +211,8 @@ func buildPrunedElements(opCtx context.Context, nodes []*accessibility.Node, vpW
 
 		role := axNodeRole(n)
 		if (!inTextControl || role != "generic") && shouldKeepNode(n) {
-			bounds, visible, err := resolveVisibleBounds(opCtx, n.BackendDOMNodeID, vpW, vpH)
+			focused, _ := axPropBool(n.Properties, accessibility.PropertyNameFocused)
+			bounds, visible, err := resolveVisibleBounds(opCtx, n.BackendDOMNodeID, vpW, vpH, focused)
 			if err != nil {
 				return err
 			}
@@ -335,46 +336,115 @@ func extractStates(props []*accessibility.Property) []string {
 	return states
 }
 
-func resolveVisibleBounds(opCtx context.Context, backendID cdp.BackendNodeID, vpW, vpH int) (cua.Rect, bool, error) {
-	bounds, err := queryElementBounds(opCtx, backendID)
+const minOffscreenHackMargin = 4096
+
+func resolveVisibleBounds(opCtx context.Context, backendID cdp.BackendNodeID, vpW, vpH int, focused bool) (cua.Rect, bool, error) {
+	quads, err := queryElementQuads(opCtx, backendID)
 	if err != nil {
 		return cua.Rect{}, false, err
 	}
-	if bounds.W <= 0 || bounds.H <= 0 {
-		return cua.Rect{}, false, nil
-	}
-	if bounds.X+bounds.W <= 0 || bounds.Y+bounds.H <= 0 || bounds.X >= vpW || bounds.Y >= vpH {
-		return cua.Rect{}, false, nil
-	}
-	return bounds, true, nil
+	vis, ok := visibleViewportBoundsFromQuads(quads, vpW, vpH, focused)
+	return vis, ok, nil
 }
 
-func queryElementBounds(opCtx context.Context, backendID cdp.BackendNodeID) (cua.Rect, error) {
+func visibleViewportBoundsFromQuads(quads []dom.Quad, vpW, vpH int, focused bool) (cua.Rect, bool) {
+	if vpW <= 0 || vpH <= 0 {
+		return cua.Rect{}, false
+	}
+	maxOffX := max(vpW*2, minOffscreenHackMargin)
+	maxOffY := max(vpH*2, minOffscreenHackMargin)
+	vp := cua.Rect{X: 0, Y: 0, W: vpW, H: vpH}
+
+	var merged cua.Rect
+	hasVisible := false
+	for _, q := range quads {
+		r, ok := boundingRectFromQuads([]dom.Quad{q})
+		if !ok || r.W <= 0 || r.H <= 0 {
+			continue
+		}
+		if r.X < -maxOffX || r.Y < -maxOffY {
+			continue
+		}
+		vis, ok := intersectRect(r, vp)
+		if !ok {
+			continue
+		}
+		if !hasVisible {
+			merged = vis
+			hasVisible = true
+		} else {
+			merged = unionRect(merged, vis)
+		}
+	}
+	if !hasVisible {
+		return cua.Rect{}, false
+	}
+	if !focused && (merged.W < 2 || merged.H < 2) {
+		return cua.Rect{}, false
+	}
+	return merged, true
+}
+
+func visibleViewportBounds(bounds cua.Rect, vpW, vpH int, focused bool) (cua.Rect, bool) {
+	if bounds.W <= 0 || bounds.H <= 0 {
+		return cua.Rect{}, false
+	}
+	x1, y1 := float64(bounds.X), float64(bounds.Y)
+	x2, y2 := float64(bounds.X+bounds.W), float64(bounds.Y+bounds.H)
+	return visibleViewportBoundsFromQuads([]dom.Quad{{x1, y1, x2, y1, x2, y2, x1, y2}}, vpW, vpH, focused)
+}
+
+func intersectRect(a, b cua.Rect) (cua.Rect, bool) {
+	x1 := max(a.X, b.X)
+	y1 := max(a.Y, b.Y)
+	x2 := min(a.X+a.W, b.X+b.W)
+	y2 := min(a.Y+a.H, b.Y+b.H)
+	if x2 <= x1 || y2 <= y1 {
+		return cua.Rect{}, false
+	}
+	return cua.Rect{
+		X: x1,
+		Y: y1,
+		W: x2 - x1,
+		H: y2 - y1,
+	}, true
+}
+
+func unionRect(a, b cua.Rect) cua.Rect {
+	x1 := min(a.X, b.X)
+	y1 := min(a.Y, b.Y)
+	x2 := max(a.X+a.W, b.X+b.W)
+	y2 := max(a.Y+a.H, b.Y+b.H)
+	return cua.Rect{
+		X: x1,
+		Y: y1,
+		W: x2 - x1,
+		H: y2 - y1,
+	}
+}
+
+func queryElementQuads(opCtx context.Context, backendID cdp.BackendNodeID) ([]dom.Quad, error) {
 	quadsRes, err := chromedp.Call(opCtx, dom.GetContentQuads, dom.GetContentQuadsParams{
 		BackendNodeID: backendID,
 	})
 	if err != nil && opCtx.Err() != nil {
-		return cua.Rect{}, opCtx.Err()
+		return nil, opCtx.Err()
 	}
 	if err == nil && len(quadsRes.Quads) > 0 {
-		if rect, ok := boundingRectFromQuads(quadsRes.Quads); ok {
-			return rect, nil
-		}
+		return quadsRes.Quads, nil
 	}
 
 	boxRes, boxErr := chromedp.Call(opCtx, dom.GetBoxModel, dom.GetBoxModelParams{
 		BackendNodeID: backendID,
 	})
 	if boxErr != nil && opCtx.Err() != nil {
-		return cua.Rect{}, opCtx.Err()
+		return nil, opCtx.Err()
 	}
 	if boxErr == nil && boxRes.Model != nil && len(boxRes.Model.Border) >= 8 {
-		if rect, ok := boundingRectFromQuads([]dom.Quad{boxRes.Model.Border}); ok {
-			return rect, nil
-		}
+		return []dom.Quad{boxRes.Model.Border}, nil
 	}
 
-	return cua.Rect{}, nil
+	return nil, nil
 }
 
 func boundingRectFromQuads(quads []dom.Quad) (cua.Rect, bool) {

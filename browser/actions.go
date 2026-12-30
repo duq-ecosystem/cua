@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/dom"
@@ -31,10 +32,11 @@ const (
 	ActDrag        ActionKind = ActionKind(cua.ActDrag)
 	ActNavigate    ActionKind = "navigate"
 	ActEvalJS      ActionKind = "eval_js"
+	ActWait        ActionKind = ActionKind(cua.ActWait)
 	ActWaitSettle  ActionKind = ActionKind(cua.ActWaitSettle)
 )
 
-// Valid reports whether k is one of the 13 supported browser action primitives.
+// Valid reports whether k is one of the 14 supported browser action primitives.
 func (k ActionKind) Valid() bool {
 	if cua.ActionKind(k).Valid() {
 		return true
@@ -72,6 +74,8 @@ type ActResult struct {
 	Snapshot        cua.Snapshot `json:"snapshot"`
 }
 
+const interruptPollInterval = 50 * time.Millisecond
+
 // Act executes a sequence of browser actions on a tab against refs from snapshotID and returns a refreshed Snapshot.
 func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Action, vision bool, hooks Hooks) (ActResult, error) {
 	ts, err := e.resolveTab(ctx, tabID)
@@ -95,22 +99,7 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 	for i, step := range steps {
 		if hooks.ShouldInterrupt != nil {
 			if reason, stop := hooks.ShouldInterrupt(); stop {
-				freshSnap, snapErr := e.captureAndStoreSnapshotLocked(ctx, ts, snapOpts)
-				if snapErr != nil {
-					return ActResult{
-						Completed:       i,
-						Interrupted:     true,
-						InterruptReason: reason,
-						EvalOutput:      evalOut,
-					}, snapErr
-				}
-				return ActResult{
-					Completed:       i,
-					Interrupted:     true,
-					InterruptReason: reason,
-					EvalOutput:      evalOut,
-					Snapshot:        freshSnap,
-				}, nil
+				return e.interruptedActResultLocked(ctx, ts, snapOpts, i, reason, evalOut)
 			}
 		}
 
@@ -130,9 +119,12 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 			hooks.OnStep(i, step, target.boundsPtr())
 		}
 
-		stepEval, err := executeActionStep(opCtx, step, target)
+		stepEval, interrupted, reason, err := runActionStep(opCtx, step, target, hooks.ShouldInterrupt)
 		releaseRemoteObject(opCtx, target.objectID)
 		cancel()
+		if interrupted {
+			return e.interruptedActResultLocked(ctx, ts, snapOpts, i, reason, evalOut)
+		}
 		if err != nil {
 			freshSnap, _ := e.captureAndStoreSnapshotLocked(ctx, ts, snapOpts)
 			return ActResult{
@@ -143,6 +135,12 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 		}
 		if step.Kind == ActEvalJS {
 			evalOut = stepEval
+		}
+	}
+
+	if hooks.ShouldInterrupt != nil {
+		if reason, stop := hooks.ShouldInterrupt(); stop {
+			return e.interruptedActResultLocked(ctx, ts, snapOpts, len(steps), reason, evalOut)
 		}
 	}
 
@@ -158,6 +156,81 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 		EvalOutput: evalOut,
 		Snapshot:   freshSnap,
 	}, nil
+}
+
+func (e *Engine) interruptedActResultLocked(
+	callerCtx context.Context,
+	ts *tabSession,
+	snapOpts SnapshotOptions,
+	completed int,
+	reason string,
+	evalOut string,
+) (ActResult, error) {
+	freshSnap, snapErr := e.captureAndStoreSnapshotLocked(callerCtx, ts, snapOpts)
+	if snapErr != nil {
+		return ActResult{
+			Completed:       completed,
+			Interrupted:     true,
+			InterruptReason: reason,
+			EvalOutput:      evalOut,
+		}, snapErr
+	}
+	return ActResult{
+		Completed:       completed,
+		Interrupted:     true,
+		InterruptReason: reason,
+		EvalOutput:      evalOut,
+		Snapshot:        freshSnap,
+	}, nil
+}
+
+func runActionStep(
+	opCtx context.Context,
+	step Action,
+	target resolvedTarget,
+	shouldInterrupt func() (string, bool),
+) (evalOut string, interrupted bool, reason string, err error) {
+	if (step.Kind != ActWaitSettle && step.Kind != ActWait) || shouldInterrupt == nil {
+		out, execErr := executeActionStep(opCtx, step, target)
+		return out, false, "", execErr
+	}
+
+	stepCtx, stepCancel := context.WithCancel(opCtx)
+	pollCtx, pollCancel := context.WithCancel(stepCtx)
+	pollDone := make(chan struct{})
+
+	var (
+		trig       bool
+		trigReason string
+	)
+	go func() {
+		defer close(pollDone)
+		ticker := time.NewTicker(interruptPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pollCtx.Done():
+				return
+			case <-ticker.C:
+				if r, stop := shouldInterrupt(); stop {
+					trig = true
+					trigReason = r
+					stepCancel()
+					return
+				}
+			}
+		}
+	}()
+
+	out, execErr := executeActionStep(stepCtx, step, target)
+	pollCancel()
+	<-pollDone
+	stepCancel()
+
+	if trig {
+		return out, true, trigReason, nil
+	}
+	return out, false, "", execErr
 }
 
 type resolvedTarget struct {
@@ -220,10 +293,28 @@ func resolveStepTarget(opCtx context.Context, step Action, snapID string, snapRe
 		return resolvedTarget{}, fmt.Errorf("browser: stale ref @%s disappeared or detached", refKey)
 	}
 
-	liveBounds, err := queryElementBounds(opCtx, entry.backendID)
-	if err != nil || liveBounds.W <= 0 || liveBounds.H <= 0 {
+	quads, err := queryElementQuads(opCtx, entry.backendID)
+	if err != nil || len(quads) == 0 {
 		releaseRemoteObject(opCtx, resNode.Object.ObjectID)
 		return resolvedTarget{}, fmt.Errorf("browser: stale ref @%s disappeared or detached", refKey)
+	}
+	liveBounds, ok := boundingRectFromQuads(quads)
+	if !ok || liveBounds.W <= 0 || liveBounds.H <= 0 {
+		releaseRemoteObject(opCtx, resNode.Object.ObjectID)
+		return resolvedTarget{}, fmt.Errorf("browser: stale ref @%s disappeared or detached", refKey)
+	}
+
+	vpW, vpH, err := queryViewport(opCtx)
+	if err != nil {
+		releaseRemoteObject(opCtx, resNode.Object.ObjectID)
+		return resolvedTarget{}, err
+	}
+	if vpW > 0 && vpH > 0 {
+		if vis, visOK := visibleViewportBoundsFromQuads(quads, vpW, vpH, true); visOK {
+			liveBounds = vis
+		} else if vis, visOK := intersectRect(liveBounds, cua.Rect{X: 0, Y: 0, W: vpW, H: vpH}); visOK {
+			liveBounds = vis
+		}
 	}
 
 	return resolvedTarget{
@@ -283,10 +374,29 @@ func executeActionStep(opCtx context.Context, step Action, target resolvedTarget
 		return "", chromedp.Do(opCtx, chromedp.Navigate(step.Text))
 	case ActEvalJS:
 		return evalJS(opCtx, step.Text)
+	case ActionKind(cua.ActWait):
+		return "", waitFixedDuration(opCtx, step.TimeoutMs)
 	case ActWaitSettle:
 		return "", waitSettle(opCtx, step.TimeoutMs)
 	default:
 		return "", fmt.Errorf("browser: unsupported action kind %q", step.Kind)
+	}
+}
+
+func waitFixedDuration(opCtx context.Context, timeoutMs int) error {
+	d := time.Duration(timeoutMs) * time.Millisecond
+	if d <= 0 {
+		d = time.Second
+	} else if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-opCtx.Done():
+		return opCtx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 

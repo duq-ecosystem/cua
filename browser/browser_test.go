@@ -9,9 +9,11 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 	"github.com/duq-ecosystem/cua"
 )
@@ -697,4 +699,321 @@ func TestConcurrentRecoveryAndOperations(t *testing.T) {
 		t.Fatalf("final Snapshot failed: %v", err)
 	}
 	findRefByRoleAndName(t, snap.Elements, "button", "Ping")
+}
+
+func TestManagedBootstrapTabReuseAndLastTabShutdown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>Page %s</title></head><body><button type="button">Action %s</button></body></html>`, r.URL.Path, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// (a) First OpenTab reuses the managed bootstrap target so zero stray about:blank tab exists.
+	tab1, err := eng.OpenTab(ctx, srv.URL+"/first")
+	if err != nil {
+		t.Fatalf("first OpenTab: %v", err)
+	}
+	tabs, err := eng.Tabs(ctx)
+	if err != nil {
+		t.Fatalf("Tabs after first OpenTab: %v", err)
+	}
+	if len(tabs) != 1 {
+		t.Fatalf("len(Tabs()) = %d, want 1 (tabs=%+v)", len(tabs), tabs)
+	}
+	if tabs[0].ID != tab1.ID || tabs[0].Title != "Page /first" || !tabs[0].Active {
+		t.Fatalf("unexpected single tab state: %+v (want ID=%s Title='Page /first')", tabs[0], tab1.ID)
+	}
+
+	eng.mu.Lock()
+	firstBrowserCtx := eng.browserCtx
+	eng.mu.Unlock()
+	if firstBrowserCtx == nil {
+		t.Fatal("expected non-nil browserCtx while tab1 is open")
+	}
+	firstCDP := chromedp.FromContext(firstBrowserCtx)
+	if firstCDP == nil || firstCDP.Browser == nil {
+		t.Fatal("expected active chromedp Browser on firstBrowserCtx")
+	}
+	if proc := firstCDP.Browser.Process(); proc != nil {
+		if cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", proc.Pid)); err == nil && len(cmdline) > 0 {
+			if !strings.Contains(string(cmdline), "--force-renderer-accessibility") {
+				t.Fatalf("expected --force-renderer-accessibility in managed Chromium cmdline, got %q", string(cmdline))
+			}
+		}
+	}
+
+	// (b) Closing the last tab shuts down managed Chromium cleanly without marking Engine closed.
+	if err := eng.CloseTab(ctx, tab1.ID); err != nil {
+		t.Fatalf("CloseTab(tab1): %v", err)
+	}
+
+	select {
+	case <-firstCDP.Browser.LostConnection:
+	case <-time.After(3 * time.Second):
+		t.Fatal("managed Chromium connection remained alive after closing the last tab")
+	}
+
+	eng.mu.Lock()
+	stillStarted := eng.started
+	isClosed := eng.closed
+	curBrowserCtx := eng.browserCtx
+	eng.mu.Unlock()
+	if stillStarted || curBrowserCtx != nil {
+		t.Fatalf("expected managed session reset (started=%v browserCtx=%v)", stillStarted, curBrowserCtx)
+	}
+	if isClosed {
+		t.Fatal("expected Engine.closed to remain false after last CloseTab")
+	}
+
+	// Subsequent OpenTab seamlessly launches a fresh managed browser with len(Tabs()) == 1.
+	tab2, err := eng.OpenTab(ctx, srv.URL+"/second")
+	if err != nil {
+		t.Fatalf("OpenTab after managed shutdown: %v", err)
+	}
+	tabs2, err := eng.Tabs(ctx)
+	if err != nil {
+		t.Fatalf("Tabs after restart: %v", err)
+	}
+	if len(tabs2) != 1 {
+		t.Fatalf("len(Tabs()) after restart = %d, want 1 (tabs=%+v)", len(tabs2), tabs2)
+	}
+	if tabs2[0].ID != tab2.ID || tabs2[0].Title != "Page /second" {
+		t.Fatalf("unexpected restarted tab: %+v", tabs2[0])
+	}
+	snap2, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab2.ID})
+	if err != nil {
+		t.Fatalf("Snapshot on restarted tab: %v", err)
+	}
+	findRefByRoleAndName(t, snap2.Elements, "button", "Action /second")
+
+	// Close again, then verify resolveTab attaching to bootstrap target clears bootstrapTargetID
+	// so a subsequent OpenTab creates a genuinely new tab.
+	if err := eng.CloseTab(ctx, tab2.ID); err != nil {
+		t.Fatalf("CloseTab(tab2): %v", err)
+	}
+	if _, err := eng.Snapshot(ctx, SnapshotOptions{}); err != nil {
+		t.Fatalf("Snapshot on fresh bootstrap tab: %v", err)
+	}
+	if _, err := eng.OpenTab(ctx, srv.URL+"/third"); err != nil {
+		t.Fatalf("OpenTab after bootstrap Snapshot: %v", err)
+	}
+	tabs3, err := eng.Tabs(ctx)
+	if err != nil {
+		t.Fatalf("Tabs after bootstrap Snapshot + OpenTab: %v", err)
+	}
+	if len(tabs3) != 2 {
+		t.Fatalf("len(Tabs()) = %d, want 2 when bootstrap tab was already claimed by Snapshot (tabs=%+v)", len(tabs3), tabs3)
+	}
+}
+
+func TestActWaitSettleInterruptsPromptlyAndPostFinalStepInterrupt(t *testing.T) {
+	releaseSlow := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head><title>Interruptible Settle</title></head>
+<body>
+  <button id="btn" type="button">Action</button>
+  <button id="after" type="button">After Settle</button>
+  <div id="ticker" role="status">0</div>
+  <script>
+    window.__clicks = [];
+    document.getElementById('btn').addEventListener('click', function() {
+      window.__clicks.push('btn');
+    });
+    document.getElementById('after').addEventListener('click', function() {
+      window.__clicks.push('after');
+    });
+    var n = 0;
+    setInterval(function() {
+      n++;
+      document.getElementById('ticker').textContent = String(n);
+    }, 15);
+    fetch('/slow').catch(function() {});
+  </script>
+</body>
+</html>`))
+	}))
+	defer srv.Close()
+	defer close(releaseSlow)
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tab, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("OpenTab: %v", err)
+	}
+	snap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab.ID})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	afterRef := findRefByRoleAndName(t, snap.Elements, "button", "After Settle")
+
+	// (1) ShouldInterrupt triggers on the first 50ms poll inside a 4000ms ActWaitSettle
+	// and interrupts the batch well within <150ms.
+	var pollCalls atomic.Int32
+	start := time.Now()
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActWaitSettle, TimeoutMs: 4000},
+		{Kind: ActClick, Ref: afterRef},
+	}, false, Hooks{
+		ShouldInterrupt: func() (string, bool) {
+			if pollCalls.Add(1) >= 2 {
+				return "takeover during wait_settle", true
+			}
+			return "", false
+		},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Act(wait_settle interrupt) returned unexpected error: %v", err)
+	}
+	if !res.Interrupted || res.InterruptReason != "takeover during wait_settle" {
+		t.Fatalf("expected Interrupted=true reason='takeover during wait_settle', got %+v", res)
+	}
+	if res.Completed != 0 {
+		t.Fatalf("Completed = %d, want 0", res.Completed)
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("ActWaitSettle interrupt took %v, want < 150ms", elapsed)
+	}
+	if res.Snapshot.ID == "" {
+		t.Fatal("expected refreshed snapshot after interrupted wait_settle")
+	}
+
+	// (2) Interrupt occurring during the final step is caught by the post-final-step check.
+	btnRef := findRefByRoleAndName(t, res.Snapshot.Elements, "button", "Action")
+	var takeoverDuringFinal atomic.Bool
+	finalRes, err := eng.Act(ctx, tab.ID, res.Snapshot.ID, []Action{
+		{Kind: ActClick, Ref: btnRef},
+	}, false, Hooks{
+		OnStep: func(index int, _ Action, _ *cua.Rect) {
+			if index == 0 {
+				takeoverDuringFinal.Store(true)
+			}
+		},
+		ShouldInterrupt: func() (string, bool) {
+			if takeoverDuringFinal.Load() {
+				return "takeover during final step", true
+			}
+			return "", false
+		},
+	})
+	if err != nil {
+		t.Fatalf("Act(post-final-step interrupt) returned error: %v", err)
+	}
+	if !finalRes.Interrupted || finalRes.InterruptReason != "takeover during final step" {
+		t.Fatalf("expected post-final-step interrupt to be reported, got %+v", finalRes)
+	}
+	if finalRes.Completed != 1 {
+		t.Fatalf("Completed = %d, want 1", finalRes.Completed)
+	}
+
+	verifyRes, err := eng.Act(ctx, tab.ID, finalRes.Snapshot.ID, []Action{
+		{Kind: ActEvalJS, Text: `window.__clicks.join(',')`},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("verify clicks Act: %v", err)
+	}
+	if verifyRes.EvalOutput != "btn" {
+		t.Fatalf("clicks = %q, want %q", verifyRes.EvalOutput, "btn")
+	}
+
+	// (3) ActWait ("wait") also polls ShouldInterrupt every 50ms and aborts mid-wait < 150ms.
+	var waitPolls atomic.Int32
+	waitStart := time.Now()
+	waitRes, err := eng.Act(ctx, tab.ID, verifyRes.Snapshot.ID, []Action{
+		{Kind: ActWait, TimeoutMs: 4000},
+	}, false, Hooks{
+		ShouldInterrupt: func() (string, bool) {
+			if waitPolls.Add(1) >= 2 {
+				return "takeover during wait", true
+			}
+			return "", false
+		},
+	})
+	waitElapsed := time.Since(waitStart)
+	if err != nil {
+		t.Fatalf("Act(wait interrupt) error: %v", err)
+	}
+	if !waitRes.Interrupted || waitRes.InterruptReason != "takeover during wait" || waitRes.Completed != 0 {
+		t.Fatalf("Act(wait interrupt) = %+v", waitRes)
+	}
+	if waitElapsed >= 150*time.Millisecond {
+		t.Fatalf("ActWait interrupt took %v, want < 150ms", waitElapsed)
+	}
+}
+
+func TestManagedTabsDoesNotAutoLaunchBeforeOpenOrAfterLastClose(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Idle Check</title></head><body><h1>Hello</h1></body></html>`))
+	}))
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tabs, err := eng.Tabs(ctx)
+	if err != nil {
+		t.Fatalf("initial Tabs() error: %v", err)
+	}
+	if len(tabs) != 0 {
+		t.Fatalf("initial Tabs() = %+v, want empty slice", tabs)
+	}
+	eng.mu.Lock()
+	startedBefore := eng.started
+	eng.mu.Unlock()
+	if startedBefore {
+		t.Fatal("Tabs() before OpenTab must not spawn managed Chromium")
+	}
+	if err := eng.CloseTab(ctx, "nonexistent"); err == nil {
+		t.Fatal("expected CloseTab on idle engine to fail without starting Chromium")
+	}
+	if err := eng.ActivateTab(ctx, "nonexistent"); err == nil {
+		t.Fatal("expected ActivateTab on idle engine to fail without starting Chromium")
+	}
+
+	tab, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("OpenTab: %v", err)
+	}
+	tabs, err = eng.Tabs(ctx)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != tab.ID {
+		t.Fatalf("Tabs() after OpenTab = (%+v, %v), want 1 tab %q", tabs, err, tab.ID)
+	}
+
+	// Simulate CloseTab immediately followed by Tabs() (exact caller sequence after closing last tab).
+	if err := eng.CloseTab(ctx, tab.ID); err != nil {
+		t.Fatalf("CloseTab(last): %v", err)
+	}
+	tabsAfterClose, err := eng.Tabs(ctx)
+	if err != nil {
+		t.Fatalf("Tabs() after CloseTab(last): %v", err)
+	}
+	if len(tabsAfterClose) != 0 {
+		t.Fatalf("Tabs() after CloseTab(last) = %+v, want empty", tabsAfterClose)
+	}
+	eng.mu.Lock()
+	startedAfterClose := eng.started
+	eng.mu.Unlock()
+	if startedAfterClose {
+		t.Fatal("Tabs() after closing last tab must not respawn managed Chromium")
+	}
 }

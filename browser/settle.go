@@ -88,11 +88,21 @@ func waitSettle(opCtx context.Context, timeoutMs int) error {
 
 	// Enable lifecycle and network notifications; ignore non-cancellation errors
 	// on targets that already have them enabled or do not support them.
-	if _, err := chromedp.Call(budgetCtx, page.SetLifecycleEventsEnabled, page.SetLifecycleEventsEnabledParams{Enabled: true}); err != nil && opCtx.Err() != nil {
-		return opCtx.Err()
+	if _, err := chromedp.Call(budgetCtx, page.SetLifecycleEventsEnabled, page.SetLifecycleEventsEnabledParams{Enabled: true}); err != nil {
+		if opCtx.Err() != nil {
+			return opCtx.Err()
+		}
+		if budgetCtx.Err() != nil {
+			return nil
+		}
 	}
-	if _, err := chromedp.Call(budgetCtx, network.Enable, network.EnableParams{}); err != nil && opCtx.Err() != nil {
-		return opCtx.Err()
+	if _, err := chromedp.Call(budgetCtx, network.Enable, network.EnableParams{}); err != nil {
+		if opCtx.Err() != nil {
+			return opCtx.Err()
+		}
+		if budgetCtx.Err() != nil {
+			return nil
+		}
 	}
 
 	tracker := newSettleTracker()
@@ -117,11 +127,13 @@ func waitSettle(opCtx context.Context, timeoutMs int) error {
 	js := fmt.Sprintf(`new Promise(function(resolve) {
   var settled = false;
   var timer = null;
+  var maxTimer = null;
   var observer = null;
   var finish = function() {
     if (settled) return;
     settled = true;
     if (timer !== null) clearTimeout(timer);
+    if (maxTimer !== null) clearTimeout(maxTimer);
     if (observer) observer.disconnect();
     if (document.hidden) {
       setTimeout(function() { resolve(true); }, 0);
@@ -129,6 +141,7 @@ func waitSettle(opCtx context.Context, timeoutMs int) error {
       requestAnimationFrame(function() { resolve(true); });
     }
   };
+  maxTimer = setTimeout(finish, %d);
   var schedule = function() {
     if (settled) return;
     if (timer !== null) clearTimeout(timer);
@@ -152,7 +165,7 @@ func waitSettle(opCtx context.Context, timeoutMs int) error {
   } else {
     window.addEventListener('load', startObserver, { once: true });
   }
-})`, quietMs)
+})`, timeoutMs, quietMs)
 
 	evalRes, evalErr := chromedp.Call(budgetCtx, runtime.Evaluate, runtime.EvaluateParams{
 		Expression:    js,

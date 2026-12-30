@@ -245,6 +245,10 @@ func TestModeAttachKeepsExternalBrowserAlive(t *testing.T) {
 		t.Fatalf("EvalOutput = %q, want %q", res.EvalOutput, "hello-attach")
 	}
 
+	if err := eng.CloseTab(ctx, tab.ID); err != nil {
+		t.Fatalf("eng.CloseTab in ModeAttach: %v", err)
+	}
+
 	if err := eng.Close(); err != nil {
 		t.Fatalf("eng.Close: %v", err)
 	}

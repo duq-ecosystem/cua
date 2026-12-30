@@ -4,17 +4,23 @@ package desktop
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/godbus/dbus/v5"
+	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/xproto"
 )
 
@@ -110,15 +116,17 @@ func TestATSPINodePruningAndStateDecoding(t *testing.T) {
 			"grouping", "section", "unknown", "redundant object",
 		}
 		for _, role := range containers {
-			_, keep, traverse := pruneATSPINode(atspiNodeInfo{
-				Role:     role,
-				Name:     "   ",
-				NActions: 0,
-				States:   mkStates(atspiStateBitVisible, atspiStateBitShowing, atspiStateBitEnabled),
-				Bounds:   cua.Rect{X: 0, Y: 0, W: 400, H: 300},
-			})
-			if keep || !traverse {
-				t.Fatalf("role %q: expected keep=false traverse=true, got keep=%v traverse=%v", role, keep, traverse)
+			for _, nActions := range []int{0, 2} {
+				_, keep, traverse := pruneATSPINode(atspiNodeInfo{
+					Role:     role,
+					Name:     "   ",
+					NActions: nActions,
+					States:   mkStates(atspiStateBitVisible, atspiStateBitShowing, atspiStateBitEnabled),
+					Bounds:   cua.Rect{X: 0, Y: 0, W: 400, H: 300},
+				})
+				if keep || !traverse {
+					t.Fatalf("role %q (nActions=%d): expected keep=false traverse=true, got keep=%v traverse=%v", role, nActions, keep, traverse)
+				}
 			}
 		}
 	})
@@ -366,32 +374,45 @@ func assertPixelRGBA(t *testing.T, img *image.RGBA, x, y int, want color.RGBA) {
 func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 	t.Parallel()
 
-	t.Run("rotates_8_slot_pool_reuses_mapped_syncs_before_reuse_and_restores", func(t *testing.T) {
+	t.Run("skips_evdev_reserved_keycode_8_indexes_multiple_xkb_groups_rotates_and_restores", func(t *testing.T) {
 		t.Parallel()
 
 		const (
 			minKC = xproto.Keycode(8)
-			maxKC = xproto.Keycode(21)
+			maxKC = xproto.Keycode(18)
 			perKC = 4
 		)
-		// Keycodes 8..10 have ASCII keys; 11..21 (11 keycodes) are unused so pool caps at 8 (11..18).
+		// Keycode 8 is empty (must be skipped because evdev assigns no XKB key name to 8);
+		// Keycodes 9..10 have dual-group bindings (Group 0: a/b, Group 1: Cyrillic ef/yeru);
+		// Keycodes 11..18 (8 keycodes) are unused and form the scratch pool.
 		keysyms := make([]xproto.Keysym, (int(maxKC)-int(minKC)+1)*perKC)
-		keysyms[0*perKC+0] = 'a'
-		keysyms[0*perKC+1] = 'A'
-		keysyms[1*perKC+0] = 'b'
-		keysyms[1*perKC+1] = 'B'
-		keysyms[2*perKC+0] = 'c'
-		keysyms[2*perKC+1] = 'C'
+		keysyms[1*perKC+0] = 'a'
+		keysyms[1*perKC+1] = 'A'
+		keysyms[1*perKC+2] = 0x06c6 // Cyrillic_ef in Group 1
+		keysyms[1*perKC+3] = 0x06e6
+		keysyms[2*perKC+0] = 'b'
+		keysyms[2*perKC+1] = 'B'
+		keysyms[2*perKC+2] = 0x06d9 // Cyrillic_yeru in Group 1
+		keysyms[2*perKC+3] = 0x06f9
 
-		km, pool := buildX11Keymap(minKC, maxKC, perKC, keysyms)
-		if len(pool.pool) != maxX11ScratchPoolSize {
-			t.Fatalf("expected pool size %d, got %d (%v)", maxX11ScratchPoolSize, len(pool.pool), pool.pool)
+		groups, pool := buildX11Keymaps(minKC, maxKC, perKC, keysyms)
+		if len(pool.pool) != 8 || pool.pool[0] != 11 {
+			t.Fatalf("expected pool [11..18] skipping kc=8, got %v", pool.pool)
 		}
 		// Mutate input slice after build to verify origRows were cloned.
 		keysyms[3*perKC] = 0xdeadbeef
 
-		if _, ok := km['a']; !ok {
-			t.Fatal("expected 'a' in static keymap")
+		if len(groups) != 2 {
+			t.Fatalf("expected 2 XKB group maps for perKC=4, got %d", len(groups))
+		}
+		if b0, ok := groups[0]['a']; !ok || b0.keycode != 9 || b0.shift {
+			t.Fatalf("expected 'a' on kc=9 in group 0, got (%+v, %v)", b0, ok)
+		}
+		if _, ok := groups[1]['a']; ok {
+			t.Fatal("did not expect 'a' in group 1 where kc=9 maps to Cyrillic_ef")
+		}
+		if b1, ok := groups[1][0x06c6]; !ok || b1.keycode != 9 || b1.shift {
+			t.Fatalf("expected Cyrillic_ef on kc=9 in group 1, got (%+v, %v)", b1, ok)
 		}
 
 		type mapOp struct {
@@ -401,16 +422,21 @@ func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 			row   []xproto.Keysym
 		}
 		var ops []mapOp
-		changeFn := func(kc xproto.Keycode, width int, row []xproto.Keysym) {
+		changeFn := func(kc xproto.Keycode, width int, row []xproto.Keysym) error {
 			ops = append(ops, mapOp{
 				kind:  "remap",
 				kc:    kc,
 				perKC: width,
 				row:   append([]xproto.Keysym(nil), row...),
 			})
+			return nil
 		}
 		syncFn := func() {
 			ops = append(ops, mapOp{kind: "sync"})
+		}
+		drainFn := func(context.Context) error {
+			ops = append(ops, mapOp{kind: "drain"})
+			return nil
 		}
 
 		// "Привет мир 🚀" has 12 runes and 9 unique unmapped runes:
@@ -418,7 +444,7 @@ func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 		syms := textToKeysyms("Привет мир 🚀")
 		gotKCs := make([]xproto.Keycode, len(syms))
 		for i, rawSym := range syms {
-			binding, err := pool.resolve(xproto.Keysym(rawSym), changeFn, syncFn)
+			binding, err := pool.resolve(context.Background(), xproto.Keysym(rawSym), changeFn, syncFn, drainFn)
 			if err != nil {
 				t.Fatalf("resolve(%#x) unexpected error: %v", rawSym, err)
 			}
@@ -437,18 +463,18 @@ func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 
 		// Expected ops:
 		// 8 initial remaps (each remap + sync = 16 ops),
-		// 0 ops for the 3 repeated runes (и, р, ' '),
-		// 1 pre-reuse sync + 1 remap + 1 post-remap sync for 🚀 (3 ops) => 19 ops total.
-		if len(ops) != 19 {
-			t.Fatalf("expected 19 map/sync ops, got %d: %+v", len(ops), ops)
+		// 0 ops for the 3 repeated runes,
+		// 1 pre-reuse sync + 1 drain + 1 remap + 1 post-remap sync for 🚀 (4 ops) => 20 ops total.
+		if len(ops) != 20 {
+			t.Fatalf("expected 20 map/sync/drain ops, got %d: %+v", len(ops), ops)
 		}
-		if ops[16].kind != "sync" || ops[17].kind != "remap" || ops[17].kc != 11 || ops[18].kind != "sync" {
-			t.Fatalf("expected pre-reuse sync before overwriting slot 11, got ops[16:19]=%+v", ops[16:])
+		if ops[16].kind != "sync" || ops[17].kind != "drain" || ops[18].kind != "remap" || ops[18].kc != 11 || ops[19].kind != "sync" {
+			t.Fatalf("expected pre-reuse sync+drain before overwriting slot 11, got ops[16:]=%+v", ops[16:])
 		}
 		wantRocketSym := xproto.Keysym(runeToKeysym('🚀'))
-		wantRocketRow := []xproto.Keysym{wantRocketSym, wantRocketSym, 0, 0}
-		if ops[17].perKC != perKC || !reflect.DeepEqual(ops[17].row, wantRocketRow) {
-			t.Fatalf("unexpected remap row for 🚀: perKC=%d row=%#x, want perKC=%d row=%#x", ops[17].perKC, ops[17].row, perKC, wantRocketRow)
+		wantRocketRow := []xproto.Keysym{wantRocketSym, wantRocketSym, wantRocketSym, wantRocketSym}
+		if ops[18].perKC != perKC || !reflect.DeepEqual(ops[18].row, wantRocketRow) {
+			t.Fatalf("unexpected remap row for 🚀: perKC=%d row=%#x, want perKC=%d row=%#x", ops[18].perKC, ops[18].row, perKC, wantRocketRow)
 		}
 
 		// Close-time restoration restores all 8 modified keycodes with exact perKC zero rows and 1 trailing sync.
@@ -458,7 +484,7 @@ func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 			t.Fatalf("expected 8 restores + 1 sync (9 ops), got %d: %+v", len(ops), ops)
 		}
 		wantZeroRow := make([]xproto.Keysym, perKC)
-		for i := range maxX11ScratchPoolSize {
+		for i := range 8 {
 			wantKC := xproto.Keycode(11 + i)
 			if ops[i].kind != "remap" || ops[i].kc != wantKC || ops[i].perKC != perKC || !reflect.DeepEqual(ops[i].row, wantZeroRow) {
 				t.Fatalf("restore op[%d] = %+v, want remap kc=%d perKC=%d row=%v", i, ops[i], wantKC, perKC, wantZeroRow)
@@ -479,7 +505,7 @@ func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 		}
 	})
 
-	t.Run("falls_back_to_maxKC_and_restores_nonempty_original_row", func(t *testing.T) {
+	t.Run("propagates_ChangeKeyboardMapping_error_and_falls_back_to_maxKC", func(t *testing.T) {
 		t.Parallel()
 
 		const (
@@ -497,16 +523,27 @@ func TestX11ScratchKeycodePoolRotationAndRestore(t *testing.T) {
 			t.Fatalf("expected fallback pool [%d], got %v", maxKC, pool.pool)
 		}
 
+		badValErr := errors.New("BadValue")
+		if _, err := pool.resolve(context.Background(), xproto.Keysym(runeToKeysym('🚀')), func(xproto.Keycode, int, []xproto.Keysym) error {
+			return badValErr
+		}, nil, nil); !errors.Is(err, badValErr) {
+			t.Fatalf("expected BadValue error propagation, got %v", err)
+		}
+		if _, cached := pool.symToKC[xproto.Keysym(runeToKeysym('🚀'))]; cached {
+			t.Fatal("failed remap must not cache keysym in symToKC")
+		}
+
 		var restoredRow []xproto.Keysym
 		var restoredKC xproto.Keycode
 		syncCount := 0
-		changeFn := func(kc xproto.Keycode, _ int, row []xproto.Keysym) {
+		changeFn := func(kc xproto.Keycode, _ int, row []xproto.Keysym) error {
 			restoredKC = kc
 			restoredRow = append([]xproto.Keysym(nil), row...)
+			return nil
 		}
 		syncFn := func() { syncCount++ }
 
-		binding, err := pool.resolve(xproto.Keysym(runeToKeysym('🚀')), changeFn, syncFn)
+		binding, err := pool.resolve(context.Background(), xproto.Keysym(runeToKeysym('🚀')), changeFn, syncFn, nil)
 		if err != nil || binding.keycode != maxKC {
 			t.Fatalf("resolve on fallback pool = (%+v, %v), want keycode %d", binding, err, maxKC)
 		}
@@ -611,6 +648,28 @@ func TestMatchATSPIWindowDisambiguatesOverlappingWindows(t *testing.T) {
 		if got, ok := matchATSPIWindow(target, candidates); ok || got != "" {
 			t.Fatalf("expected no match, got (%q, %v)", got, ok)
 		}
+
+		// Two distinct maximized apps sharing identical bounds must not cross-match when neither title nor app matches.
+		maxTarget := Window{
+			ID:     "0x400",
+			Title:  "Messenger Chat",
+			App:    "Messenger",
+			Bounds: cua.Rect{X: 0, Y: 0, W: 1920, H: 1080},
+		}
+		maxOther := []Window{
+			{
+				ID:     "atspi::1.99:/org/a11y/atspi/accessible/1",
+				Title:  "Code Workspace",
+				App:    "Editor",
+				Bounds: cua.Rect{X: 0, Y: 0, W: 1920, H: 1080},
+			},
+		}
+		if got, ok := matchATSPIWindow(maxTarget, maxOther); ok || got != "" {
+			t.Fatalf("expected no cross-match between conflicting maximized apps, got (%q, %v)", got, ok)
+		}
+		if !isATSPITopLevelWindowRole("filler", "Main Window") || isATSPITopLevelWindowRole("filler", "") {
+			t.Fatal("expected titled Qt filler top-level role accepted and untitled filler rejected")
+		}
 	})
 }
 
@@ -665,4 +724,1208 @@ func TestATSPISupportsInterfaceIntrospection(t *testing.T) {
 	if !atspiSupportsInterface(containerIfaces, atspiIfaceComponent) {
 		t.Fatal("expected container with Component interface to allow GetExtents query")
 	}
+}
+
+func TestX11EWMHWindowFiltering(t *testing.T) {
+	t.Parallel()
+
+	const (
+		atomNormal       = xproto.Atom(10)
+		atomDialog       = xproto.Atom(11)
+		atomVendorPrefix = xproto.Atom(12)
+		atomDesktop      = xproto.Atom(20)
+		atomDock         = xproto.Atom(21)
+		atomTooltip      = xproto.Atom(22)
+		atomNotify       = xproto.Atom(23)
+		atomSplash       = xproto.Atom(24)
+		atomDropdown     = xproto.Atom(25)
+		atomPopupMenu    = xproto.Atom(26)
+		atomCombo        = xproto.Atom(27)
+		atomDND          = xproto.Atom(28)
+		atomUtility      = xproto.Atom(29)
+
+		stateHidden      = xproto.Atom(40)
+		stateSkipTaskbar = xproto.Atom(41)
+		stateSkipPager   = xproto.Atom(42)
+		stateAbove       = xproto.Atom(43)
+	)
+
+	filter := ewmhFilterAtoms{
+		typeDesktop:      atomDesktop,
+		typeDock:         atomDock,
+		typeTooltip:      atomTooltip,
+		typeNotify:       atomNotify,
+		typeSplash:       atomSplash,
+		typeDropdown:     atomDropdown,
+		typePopupMenu:    atomPopupMenu,
+		typeCombo:        atomCombo,
+		typeDND:          atomDND,
+		typeUtility:      atomUtility,
+		stateHidden:      stateHidden,
+		stateSkipTaskbar: stateSkipTaskbar,
+		stateSkipPager:   stateSkipPager,
+	}
+
+	cases := []struct {
+		name     string
+		mapState byte
+		winClass uint16
+		types    []xproto.Atom
+		states   []xproto.Atom
+		focused  bool
+		want     bool
+	}{
+		{
+			name:     "normal_app_window",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNormal},
+			want:     true,
+		},
+		{
+			name:     "dialog_window_without_state",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomDialog},
+			want:     true,
+		},
+		{
+			name:     "vendor_extension_prefix_with_normal_fallback",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomVendorPrefix, atomNormal},
+			want:     true,
+		},
+		{
+			name:     "unmapped_window_in_net_client_list",
+			mapState: xproto.MapStateUnmapped,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNormal},
+			want:     false,
+		},
+		{
+			name:     "input_only_helper_window",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOnly,
+			types:    []xproto.Atom{atomNormal},
+			want:     false,
+		},
+		{
+			name:     "minimized_hidden_window",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNormal},
+			states:   []xproto.Atom{stateHidden},
+			focused:  true,
+			want:     false,
+		},
+		{
+			name:     "desktop_icons_wallpaper_layer",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomDesktop},
+			states:   []xproto.Atom{stateSkipTaskbar, stateSkipPager},
+			want:     false,
+		},
+		{
+			name:     "dock_panel",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomDock},
+			focused:  true,
+			want:     false,
+		},
+		{
+			name:     "tooltip_notification_splash_menus_combo_dnd_excluded",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomTooltip},
+			want:     false,
+		},
+		{
+			name:     "notification_excluded",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNotify},
+			want:     false,
+		},
+		{
+			name:     "splash_excluded",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomSplash},
+			want:     false,
+		},
+		{
+			name:     "dropdown_popup_combo_dnd_excluded",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomPopupMenu},
+			want:     false,
+		},
+		{
+			name:     "utility_with_skip_taskbar_unfocused_excluded",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomUtility},
+			states:   []xproto.Atom{stateSkipTaskbar},
+			focused:  false,
+			want:     false,
+		},
+		{
+			name:     "utility_with_skip_taskbar_when_active_included",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomUtility},
+			states:   []xproto.Atom{stateSkipTaskbar},
+			focused:  true,
+			want:     true,
+		},
+		{
+			name:     "floating_overlay_with_skip_taskbar_and_skip_pager_unfocused_excluded",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNormal},
+			states:   []xproto.Atom{stateSkipTaskbar, stateSkipPager, stateAbove},
+			focused:  false,
+			want:     false,
+		},
+		{
+			name:     "floating_overlay_when_explicitly_active_included",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNormal},
+			states:   []xproto.Atom{stateSkipTaskbar, stateSkipPager, stateAbove},
+			focused:  true,
+			want:     true,
+		},
+		{
+			name:     "normal_window_with_only_skip_taskbar_included",
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			types:    []xproto.Atom{atomNormal},
+			states:   []xproto.Atom{stateSkipTaskbar},
+			focused:  false,
+			want:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := filter.shouldIncludeWindow(tc.mapState, tc.winClass, tc.types, tc.states, tc.focused)
+			if got != tc.want {
+				t.Fatalf("shouldIncludeWindow() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+type statefulA11yBus struct {
+	mu                  sync.Mutex
+	addr                string
+	isEnabled           bool
+	screenReaderEnabled bool
+	onScreenReaderTrue  func()
+}
+
+func (b *statefulA11yBus) GetAddress() (string, *dbus.Error) {
+	return b.addr, nil
+}
+
+func (b *statefulA11yBus) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
+	if iface != "org.a11y.Status" {
+		return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.UnknownInterface", []any{iface})
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch prop {
+	case "IsEnabled":
+		return dbus.MakeVariant(b.isEnabled), nil
+	case "ScreenReaderEnabled":
+		return dbus.MakeVariant(b.screenReaderEnabled), nil
+	default:
+		return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.UnknownProperty", []any{prop})
+	}
+}
+
+func (b *statefulA11yBus) Set(iface, prop string, val dbus.Variant) *dbus.Error {
+	if iface != "org.a11y.Status" {
+		return dbus.NewError("org.freedesktop.DBus.Error.UnknownInterface", []any{iface})
+	}
+	v, ok := val.Value().(bool)
+	if !ok {
+		return dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{prop})
+	}
+	var cb func()
+	b.mu.Lock()
+	switch prop {
+	case "IsEnabled":
+		b.isEnabled = v
+	case "ScreenReaderEnabled":
+		was := b.screenReaderEnabled
+		b.screenReaderEnabled = v
+		if !was && v {
+			cb = b.onScreenReaderTrue
+		}
+	default:
+		b.mu.Unlock()
+		return dbus.NewError("org.freedesktop.DBus.Error.UnknownProperty", []any{prop})
+	}
+	b.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return nil
+}
+
+func (b *statefulA11yBus) snapshotStatus() (isEnabled, screenReader bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.isEnabled, b.screenReaderEnabled
+}
+
+type dynamicATSPINode struct {
+	mu       sync.Mutex
+	role     string
+	name     string
+	ifaces   []string
+	states   []uint32
+	bounds   atspiExtents
+	children []atspiObjRef
+}
+
+func (n *dynamicATSPINode) GetInterfaces() ([]string, *dbus.Error) { return n.ifaces, nil }
+func (n *dynamicATSPINode) GetRoleName() (string, *dbus.Error)     { return n.role, nil }
+func (n *dynamicATSPINode) GetState() ([]uint32, *dbus.Error)      { return n.states, nil }
+func (n *dynamicATSPINode) GetExtents(_ uint32) (atspiExtents, *dbus.Error) {
+	return n.bounds, nil
+}
+func (n *dynamicATSPINode) GetChildren() ([]atspiObjRef, *dbus.Error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]atspiObjRef, len(n.children))
+	copy(out, n.children)
+	return out, nil
+}
+func (n *dynamicATSPINode) Get(_, prop string) (dbus.Variant, *dbus.Error) {
+	switch prop {
+	case "Name":
+		return dbus.MakeVariant(n.name), nil
+	case "NActions":
+		return dbus.MakeVariant(int32(1)), nil
+	case "ChildCount":
+		n.mu.Lock()
+		c := len(n.children)
+		n.mu.Unlock()
+		return dbus.MakeVariant(int32(c)), nil
+	default:
+		return dbus.MakeVariant(""), nil
+	}
+}
+
+func TestATSPIScreenReaderEnabledActivationAndWarmupOverDBus(t *testing.T) {
+	t.Parallel()
+
+	t.Run("enables_ScreenReaderEnabled_and_warms_up_async_chromium_tree_on_first_query", func(t *testing.T) {
+		t.Parallel()
+
+		busAddr := startPrivateDBusDaemon(t)
+		srvConn, err := dbus.Connect(busAddr)
+		if err != nil {
+			t.Fatalf("connect srvConn: %v", err)
+		}
+		t.Cleanup(func() { _ = srvConn.Close() })
+
+		for _, name := range []string{"org.a11y.Bus", atspiRegistryDest} {
+			reply, rErr := srvConn.RequestName(name, dbus.NameFlagDoNotQueue)
+			if rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+				t.Fatalf("RequestName(%s) = (%v, %v)", name, reply, rErr)
+			}
+		}
+
+		visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled) | (1 << atspiStateBitActive))
+		srvName := srvConn.Names()[0]
+
+		// Initially (while ScreenReaderEnabled == false), Chromium only exposes the top-level frame with 0 children.
+		frameNode := &dynamicATSPINode{
+			role:   "frame",
+			name:   "Workspace - Chromium",
+			ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent},
+			states: []uint32{visWord},
+			bounds: atspiExtents{X: 0, Y: 0, W: 1280, H: 800},
+		}
+		btnNode := &dynamicATSPINode{
+			role:   "push button",
+			name:   "New Issue",
+			ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent, atspiIfaceAction},
+			states: []uint32{visWord},
+			bounds: atspiExtents{X: 80, Y: 120, W: 140, H: 36},
+		}
+		linkNode := &dynamicATSPINode{
+			role:   "link",
+			name:   "Documentation",
+			ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent, atspiIfaceAction},
+			states: []uint32{visWord},
+			bounds: atspiExtents{X: 260, Y: 120, W: 160, H: 36},
+		}
+		appNode := &dynamicATSPINode{
+			role:     "application",
+			name:     "Chromium",
+			ifaces:   []string{atspiIfaceAccessible},
+			states:   []uint32{visWord},
+			children: []atspiObjRef{{Name: srvName, Path: "/org/a11y/atspi/accessible/win1"}},
+		}
+		rootNode := &dynamicATSPINode{
+			role:     "desktop frame",
+			name:     "main",
+			ifaces:   []string{atspiIfaceAccessible},
+			states:   []uint32{visWord},
+			children: []atspiObjRef{{Name: srvName, Path: "/org/a11y/atspi/accessible/app1"}},
+		}
+
+		a11yStatus := &statefulA11yBus{
+			addr:                busAddr,
+			isEnabled:           true,
+			screenReaderEnabled: false,
+			onScreenReaderTrue: func() {
+				// Simulate Chromium asynchronously populating its AXTree ~60ms after ScreenReaderEnabled flips true.
+				go func() {
+					time.Sleep(60 * time.Millisecond)
+					frameNode.mu.Lock()
+					frameNode.children = []atspiObjRef{
+						{Name: srvName, Path: "/org/a11y/atspi/accessible/btn1"},
+						{Name: srvName, Path: "/org/a11y/atspi/accessible/link1"},
+					}
+					frameNode.mu.Unlock()
+					_ = srvConn.Emit("/org/a11y/atspi/accessible/win1", "org.a11y.atspi.Event.Object.ChildrenChanged", "add", int32(0), int32(0), dbus.MakeVariant(""))
+				}()
+			},
+		}
+		_ = srvConn.Export(a11yStatus, "/org/a11y/bus", "org.a11y.Bus")
+		_ = srvConn.Export(a11yStatus, "/org/a11y/bus", "org.freedesktop.DBus.Properties")
+
+		for path, node := range map[dbus.ObjectPath]*dynamicATSPINode{
+			atspiRootPath:                      rootNode,
+			"/org/a11y/atspi/accessible/app1":  appNode,
+			"/org/a11y/atspi/accessible/win1":  frameNode,
+			"/org/a11y/atspi/accessible/btn1":  btnNode,
+			"/org/a11y/atspi/accessible/link1": linkNode,
+		} {
+			_ = srvConn.Export(node, path, atspiIfaceAccessible)
+			_ = srvConn.Export(node, path, atspiIfaceComponent)
+			_ = srvConn.Export(node, path, "org.freedesktop.DBus.Properties")
+		}
+
+		display := &fakePlatformBackend{
+			windows: []Window{
+				{ID: "0x4200017", Title: "Workspace - Chromium", App: "Chromium", Focused: true, Bounds: cua.Rect{X: 0, Y: 0, W: 1280, H: 800}},
+			},
+		}
+		lb := &linuxBackend{
+			display: display,
+			atspi: newATSPIClient(func(k string) (string, bool) {
+				if k == "DBUS_SESSION_BUS_ADDRESS" {
+					return busAddr, true
+				}
+				return "", false
+			}),
+		}
+		t.Cleanup(func() { _ = lb.Close() })
+
+		elems, err := lb.Elements(context.Background(), "0x4200017")
+		if err != nil {
+			t.Fatalf("Elements() unexpected error: %v", err)
+		}
+		isEn, srEn := a11yStatus.snapshotStatus()
+		if !isEn || !srEn {
+			t.Fatalf("expected IsEnabled=true and ScreenReaderEnabled=true, got (%v, %v)", isEn, srEn)
+		}
+		if len(elems) != 3 {
+			t.Fatalf("expected initial Elements() after warmup to return frame + 2 web children (3 total), got %d: %+v", len(elems), elems)
+		}
+		if elems[1].Name != "New Issue" || elems[2].Name != "Documentation" {
+			t.Fatalf("unexpected populated elements: %+v", elems)
+		}
+	})
+
+	t.Run("enables_ScreenReaderEnabled_even_when_AT_SPI_BUS_ADDRESS_set_and_tolerates_missing_session_bus", func(t *testing.T) {
+		t.Parallel()
+
+		sessionBusAddr := startPrivateDBusDaemon(t)
+		atspiBusAddr := startPrivateDBusDaemon(t)
+
+		sessConn, err := dbus.Connect(sessionBusAddr)
+		if err != nil {
+			t.Fatalf("connect sessConn: %v", err)
+		}
+		t.Cleanup(func() { _ = sessConn.Close() })
+		if reply, rErr := sessConn.RequestName("org.a11y.Bus", dbus.NameFlagDoNotQueue); rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("RequestName(org.a11y.Bus) = (%v, %v)", reply, rErr)
+		}
+		a11yStatus := &statefulA11yBus{addr: atspiBusAddr, isEnabled: false, screenReaderEnabled: false}
+		_ = sessConn.Export(a11yStatus, "/org/a11y/bus", "org.a11y.Bus")
+		_ = sessConn.Export(a11yStatus, "/org/a11y/bus", "org.freedesktop.DBus.Properties")
+
+		atspiConn, err := dbus.Connect(atspiBusAddr)
+		if err != nil {
+			t.Fatalf("connect atspiConn: %v", err)
+		}
+		t.Cleanup(func() { _ = atspiConn.Close() })
+		if reply, rErr := atspiConn.RequestName(atspiRegistryDest, dbus.NameFlagDoNotQueue); rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("RequestName(%s) = (%v, %v)", atspiRegistryDest, reply, rErr)
+		}
+		visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled))
+		rootNode := &dynamicATSPINode{
+			role:   "desktop frame",
+			name:   "root",
+			ifaces: []string{atspiIfaceAccessible},
+			states: []uint32{visWord},
+		}
+		_ = atspiConn.Export(rootNode, atspiRootPath, atspiIfaceAccessible)
+		_ = atspiConn.Export(rootNode, atspiRootPath, "org.freedesktop.DBus.Properties")
+
+		// 1. AT_SPI_BUS_ADDRESS set WITH session D-Bus reachable -> still sets IsEnabled & ScreenReaderEnabled!
+		c1 := newATSPIClient(func(k string) (string, bool) {
+			switch k {
+			case "AT_SPI_BUS_ADDRESS":
+				return atspiBusAddr, true
+			case "DBUS_SESSION_BUS_ADDRESS":
+				return sessionBusAddr, true
+			default:
+				return "", false
+			}
+		})
+		t.Cleanup(func() { _ = c1.Close() })
+		if _, err := c1.elements(context.Background(), "", nil); err != nil {
+			t.Fatalf("c1.elements failed: %v", err)
+		}
+		if isEn, srEn := a11yStatus.snapshotStatus(); !isEn || !srEn {
+			t.Fatalf("expected IsEnabled=true & ScreenReaderEnabled=true when AT_SPI_BUS_ADDRESS set, got (%v, %v)", isEn, srEn)
+		}
+
+		// 2. AT_SPI_BUS_ADDRESS set WITHOUT session D-Bus -> pure-bus unit test succeeds without failing!
+		c2 := newATSPIClient(func(k string) (string, bool) {
+			if k == "AT_SPI_BUS_ADDRESS" {
+				return atspiBusAddr, true
+			}
+			return "", false
+		})
+		t.Cleanup(func() { _ = c2.Close() })
+		if _, err := c2.elements(context.Background(), "", nil); err != nil {
+			t.Fatalf("pure-bus c2.elements without session D-Bus failed: %v", err)
+		}
+	})
+}
+
+type fakeX11Win struct {
+	mapState byte
+	winClass uint16
+	parent   xproto.Window
+	bounds   cua.Rect
+	title    string
+	wmClass  string
+	types    []xproto.Atom
+	states   []xproto.Atom
+}
+
+type fakeX11WireServer struct {
+	mu               sync.Mutex
+	root             xproto.Window
+	minKC            xproto.Keycode
+	maxKC            xproto.Keycode
+	perKC            int
+	keymap           []xproto.Keysym
+	activeXKBGroup   byte
+	netActiveWin     xproto.Window
+	inputFocusWin    xproto.Window
+	clientList       []xproto.Window
+	windows          map[xproto.Window]*fakeX11Win
+	atomsByName      map[string]xproto.Atom
+	nextAtom         xproto.Atom
+	shiftPressed     bool
+	typedKeysyms     []xproto.Keysym
+	lastActiveSource uint32
+	onActivateReq    func(s *fakeX11WireServer, target xproto.Window)
+}
+
+func startFakeX11WireServer(t *testing.T, srv *fakeX11WireServer) *linuxX11Backend {
+	t.Helper()
+
+	srvConn, cliConn := net.Pipe()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		defer func() { _ = srvConn.Close() }()
+		srv.serve(srvConn)
+	}()
+
+	conn, err := xgb.NewConnNetWithCookieHex(cliConn, "00112233445566778899aabbccddeeff")
+	if err != nil {
+		_ = cliConn.Close()
+		t.Fatalf("NewConnNetWithCookieHex: %v", err)
+	}
+	b, err := initX11BackendConn(conn)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("initX11BackendConn: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = b.Close()
+		<-done
+	})
+	return b
+}
+
+func (s *fakeX11WireServer) intern(name string) xproto.Atom {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.atomsByName == nil {
+		s.atomsByName = make(map[string]xproto.Atom)
+		s.nextAtom = 100
+	}
+	if a, ok := s.atomsByName[name]; ok {
+		return a
+	}
+	s.nextAtom++
+	s.atomsByName[name] = s.nextAtom
+	return s.nextAtom
+}
+
+func (s *fakeX11WireServer) serve(conn net.Conn) {
+	var hdr [12]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return
+	}
+	nameLen := int(binary.LittleEndian.Uint16(hdr[6:8]))
+	dataLen := int(binary.LittleEndian.Uint16(hdr[8:10]))
+	pad4 := func(n int) int { return (n + 3) & ^3 }
+	authBytes := make([]byte, pad4(nameLen)+pad4(dataLen))
+	if len(authBytes) > 0 {
+		if _, err := io.ReadFull(conn, authBytes); err != nil {
+			return
+		}
+	}
+
+	setup := xproto.SetupInfo{
+		Status:               1,
+		ProtocolMajorVersion: 11,
+		ProtocolMinorVersion: 0,
+		ResourceIdBase:       0x02000000,
+		ResourceIdMask:       0x001fffff,
+		MaximumRequestLength: 65535,
+		RootsLen:             1,
+		PixmapFormatsLen:     1,
+		MinKeycode:           s.minKC,
+		MaxKeycode:           s.maxKC,
+		PixmapFormats: []xproto.Format{
+			{Depth: 24, BitsPerPixel: 32, ScanlinePad: 32},
+		},
+		Roots: []xproto.ScreenInfo{
+			{
+				Root:           s.root,
+				WidthInPixels:  1920,
+				HeightInPixels: 1080,
+				RootDepth:      24,
+			},
+		},
+	}
+	setupBytes := setup.Bytes()
+	binary.LittleEndian.PutUint16(setupBytes[6:8], uint16((len(setupBytes)-8)/4))
+	if _, err := conn.Write(setupBytes); err != nil {
+		return
+	}
+
+	const (
+		opGetWindowAttributes   = 3
+		opConfigureWindow       = 12
+		opGetGeometry           = 14
+		opQueryTree             = 15
+		opInternAtom            = 16
+		opGetProperty           = 20
+		opSendEvent             = 25
+		opTranslateCoordinates  = 40
+		opSetInputFocus         = 42
+		opGetInputFocus         = 43
+		opQueryExtension        = 98
+		opChangeKeyboardMapping = 100
+		opGetKeyboardMapping    = 101
+		opXTest                 = 132
+		opXKB                   = 135
+	)
+
+	var seq uint16
+	for {
+		var reqHdr [4]byte
+		if _, err := io.ReadFull(conn, reqHdr[:]); err != nil {
+			return
+		}
+		seq++
+		opcode := reqHdr[0]
+		data1 := reqHdr[1]
+		reqWords := int(binary.LittleEndian.Uint16(reqHdr[2:4]))
+		if reqWords == 0 {
+			var extLen [4]byte
+			if _, err := io.ReadFull(conn, extLen[:]); err != nil {
+				return
+			}
+			reqWords = int(binary.LittleEndian.Uint32(extLen[:])) - 1
+		}
+		req := make([]byte, reqWords*4)
+		copy(req[:4], reqHdr[:])
+		if len(req) > 4 {
+			if _, err := io.ReadFull(conn, req[4:]); err != nil {
+				return
+			}
+		}
+
+		switch opcode {
+		case opQueryExtension:
+			nLen := int(binary.LittleEndian.Uint16(req[4:6]))
+			extName := string(req[8 : 8+nLen])
+			var rep [32]byte
+			rep[0] = 1
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			switch extName {
+			case "XTEST":
+				rep[8] = 1
+				rep[9] = opXTest
+			case xkbExtensionName:
+				rep[8] = 1
+				rep[9] = opXKB
+			}
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opXKB:
+			var rep [32]byte
+			rep[0] = 1
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			switch data1 {
+			case xkbReqUseExtension:
+				rep[1] = 1 // supported = true
+				binary.LittleEndian.PutUint16(rep[8:10], 1)
+			case xkbReqGetState:
+				rep[1] = 3
+				s.mu.Lock()
+				rep[12] = s.activeXKBGroup
+				s.mu.Unlock()
+			}
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opInternAtom:
+			nLen := int(binary.LittleEndian.Uint16(req[4:6]))
+			atomName := string(req[8 : 8+nLen])
+			atom := s.intern(atomName)
+			var rep [32]byte
+			rep[0] = 1
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[8:12], uint32(atom))
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opGetInputFocus:
+			var rep [32]byte
+			rep[0] = 1
+			rep[1] = xproto.InputFocusPointerRoot
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			s.mu.Lock()
+			focus := s.inputFocusWin
+			s.mu.Unlock()
+			binary.LittleEndian.PutUint32(rep[8:12], uint32(focus))
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opSetInputFocus:
+			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
+			s.mu.Lock()
+			if s.onActivateReq == nil {
+				s.inputFocusWin = win
+			}
+			s.mu.Unlock()
+
+		case opConfigureWindow:
+			// No reply.
+
+		case opSendEvent:
+			// ClientMessage is 32 bytes starting at req[12:44].
+			if len(req) >= 44 && (req[12]&0x7f) == xproto.ClientMessage {
+				targetWin := xproto.Window(binary.LittleEndian.Uint32(req[16:20]))
+				msgType := xproto.Atom(binary.LittleEndian.Uint32(req[20:24]))
+				source := binary.LittleEndian.Uint32(req[24:28])
+				if msgType == s.intern("_NET_ACTIVE_WINDOW") {
+					s.mu.Lock()
+					s.lastActiveSource = source
+					cb := s.onActivateReq
+					s.mu.Unlock()
+					if cb != nil {
+						cb(s, targetWin)
+					}
+				}
+			}
+
+		case opGetWindowAttributes:
+			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
+			s.mu.Lock()
+			wInfo := s.windows[win]
+			s.mu.Unlock()
+			if wInfo == nil {
+				var errPkt [32]byte
+				errPkt[0] = 0
+				errPkt[1] = 3 // BadWindow
+				binary.LittleEndian.PutUint16(errPkt[2:4], seq)
+				_, _ = conn.Write(errPkt[:])
+				continue
+			}
+			var rep [44]byte
+			rep[0] = 1
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[4:8], 3)
+			binary.LittleEndian.PutUint16(rep[12:14], wInfo.winClass)
+			rep[26] = wInfo.mapState
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opGetGeometry:
+			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
+			var rep [32]byte
+			rep[0] = 1
+			rep[1] = 24
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[8:12], uint32(s.root))
+			s.mu.Lock()
+			if wInfo := s.windows[win]; wInfo != nil {
+				binary.LittleEndian.PutUint16(rep[12:14], uint16(int16(wInfo.bounds.X)))
+				binary.LittleEndian.PutUint16(rep[14:16], uint16(int16(wInfo.bounds.Y)))
+				binary.LittleEndian.PutUint16(rep[16:18], uint16(wInfo.bounds.W))
+				binary.LittleEndian.PutUint16(rep[18:20], uint16(wInfo.bounds.H))
+			}
+			s.mu.Unlock()
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opTranslateCoordinates:
+			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
+			var rep [32]byte
+			rep[0] = 1
+			rep[1] = 1 // SameScreen
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			s.mu.Lock()
+			if wInfo := s.windows[win]; wInfo != nil {
+				binary.LittleEndian.PutUint16(rep[12:14], uint16(int16(wInfo.bounds.X)))
+				binary.LittleEndian.PutUint16(rep[14:16], uint16(int16(wInfo.bounds.Y)))
+			}
+			s.mu.Unlock()
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opQueryTree:
+			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
+			var rep [32]byte
+			rep[0] = 1
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[8:12], uint32(s.root))
+			parent := s.root
+			s.mu.Lock()
+			if wInfo := s.windows[win]; wInfo != nil && wInfo.parent != 0 {
+				parent = wInfo.parent
+			}
+			s.mu.Unlock()
+			binary.LittleEndian.PutUint32(rep[12:16], uint32(parent))
+			if _, err := conn.Write(rep[:]); err != nil {
+				return
+			}
+
+		case opGetProperty:
+			win := xproto.Window(binary.LittleEndian.Uint32(req[4:8]))
+			prop := xproto.Atom(binary.LittleEndian.Uint32(req[8:12]))
+			format, propType, valBytes := s.readProperty(win, prop)
+			padded := pad4(len(valBytes))
+			rep := make([]byte, 32+padded)
+			rep[0] = 1
+			rep[1] = format
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[4:8], uint32(padded/4))
+			binary.LittleEndian.PutUint32(rep[8:12], uint32(propType))
+			switch format {
+			case 8:
+				binary.LittleEndian.PutUint32(rep[16:20], uint32(len(valBytes)))
+			case 32:
+				binary.LittleEndian.PutUint32(rep[16:20], uint32(len(valBytes)/4))
+			}
+			copy(rep[32:], valBytes)
+			if _, err := conn.Write(rep); err != nil {
+				return
+			}
+
+		case opGetKeyboardMapping:
+			firstKC := int(req[4])
+			count := int(req[5])
+			s.mu.Lock()
+			start := (firstKC - int(s.minKC)) * s.perKC
+			end := start + count*s.perKC
+			var slice []xproto.Keysym
+			if start >= 0 && end <= len(s.keymap) {
+				slice = append([]xproto.Keysym(nil), s.keymap[start:end]...)
+			}
+			perKC := s.perKC
+			s.mu.Unlock()
+
+			rep := make([]byte, 32+len(slice)*4)
+			rep[0] = 1
+			rep[1] = byte(perKC)
+			binary.LittleEndian.PutUint16(rep[2:4], seq)
+			binary.LittleEndian.PutUint32(rep[4:8], uint32(len(slice)))
+			for i, sym := range slice {
+				binary.LittleEndian.PutUint32(rep[32+i*4:36+i*4], uint32(sym))
+			}
+			if _, err := conn.Write(rep); err != nil {
+				return
+			}
+
+		case opChangeKeyboardMapping:
+			keyCodes := int(data1)
+			firstKC := int(req[4])
+			perKC := int(req[5])
+			s.mu.Lock()
+			invalid := firstKC < int(s.minKC) || firstKC+keyCodes-1 > int(s.maxKC) || perKC <= 0
+			if !invalid {
+				for i := range keyCodes * perKC {
+					sym := binary.LittleEndian.Uint32(req[8+i*4 : 12+i*4])
+					// X11 core protocol rejects keysyms with top 3 bits non-zero (> 0x1fffffff).
+					if sym&0xe0000000 != 0 {
+						invalid = true
+						break
+					}
+				}
+			}
+			if invalid {
+				s.mu.Unlock()
+				var errPkt [32]byte
+				errPkt[0] = 0
+				errPkt[1] = 2 // BadValue
+				binary.LittleEndian.PutUint16(errPkt[2:4], seq)
+				_, _ = conn.Write(errPkt[:])
+				continue
+			}
+			for kcIdx := range keyCodes {
+				dstBase := (firstKC + kcIdx - int(s.minKC)) * s.perKC
+				for col := range s.perKC {
+					var sym xproto.Keysym
+					if col < perKC {
+						off := 8 + (kcIdx*perKC+col)*4
+						sym = xproto.Keysym(binary.LittleEndian.Uint32(req[off : off+4]))
+					}
+					s.keymap[dstBase+col] = sym
+				}
+			}
+			s.mu.Unlock()
+
+		case opXTest:
+			if data1 == 2 && len(req) >= 8 { // FakeInput
+				evType := req[4]
+				kc := int(req[5])
+				s.mu.Lock()
+				base := (kc - int(s.minKC)) * s.perKC
+				if base >= 0 && base+s.perKC <= len(s.keymap) {
+					col := int(s.activeXKBGroup) * 2
+					if s.shiftPressed {
+						col++
+					}
+					if col >= s.perKC {
+						col = 0
+					}
+					sym := s.keymap[base+col]
+					switch evType {
+					case xproto.KeyPress:
+						if sym == keysymShiftL {
+							s.shiftPressed = true
+						} else {
+							s.typedKeysyms = append(s.typedKeysyms, sym)
+						}
+					case xproto.KeyRelease:
+						if sym == keysymShiftL {
+							s.shiftPressed = false
+						}
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (s *fakeX11WireServer) readProperty(win xproto.Window, prop xproto.Atom) (byte, xproto.Atom, []byte) {
+	atomClientList := s.intern("_NET_CLIENT_LIST")
+	atomActiveWin := s.intern("_NET_ACTIVE_WINDOW")
+	atomNetWMName := s.intern("_NET_WM_NAME")
+	atomUTF8 := s.intern("UTF8_STRING")
+	atomWMClass := s.intern("WM_CLASS")
+	atomWinType := s.intern("_NET_WM_WINDOW_TYPE")
+	atomWinState := s.intern("_NET_WM_STATE")
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if win == s.root {
+		switch prop {
+		case atomClientList:
+			buf := make([]byte, len(s.clientList)*4)
+			for i, w := range s.clientList {
+				binary.LittleEndian.PutUint32(buf[i*4:], uint32(w))
+			}
+			return 32, xproto.AtomWindow, buf
+		case atomActiveWin:
+			if s.netActiveWin == 0 {
+				return 0, 0, nil
+			}
+			var buf [4]byte
+			binary.LittleEndian.PutUint32(buf[:], uint32(s.netActiveWin))
+			return 32, xproto.AtomWindow, buf[:]
+		}
+		return 0, 0, nil
+	}
+
+	wInfo := s.windows[win]
+	if wInfo == nil {
+		return 0, 0, nil
+	}
+	switch prop {
+	case atomNetWMName:
+		return 8, atomUTF8, []byte(wInfo.title)
+	case atomWMClass:
+		return 8, xproto.AtomString, []byte(wInfo.wmClass + "\x00" + wInfo.wmClass + "\x00")
+	case atomWinType:
+		buf := make([]byte, len(wInfo.types)*4)
+		for i, a := range wInfo.types {
+			binary.LittleEndian.PutUint32(buf[i*4:], uint32(a))
+		}
+		return 32, xproto.AtomAtom, buf
+	case atomWinState:
+		buf := make([]byte, len(wInfo.states)*4)
+		for i, a := range wInfo.states {
+			binary.LittleEndian.PutUint32(buf[i*4:], uint32(a))
+		}
+		return 32, xproto.AtomAtom, buf
+	default:
+		return 0, 0, nil
+	}
+}
+
+func TestX11WireProtocolFocusSyncEWMHAndUnicodeEmojiTyping(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rootWin      = xproto.Window(0x50)
+		editorWin    = xproto.Window(0x100)
+		browserWin   = xproto.Window(0x200)
+		browserChild = xproto.Window(0x201)
+		desktopLayer = xproto.Window(0x300)
+		overlayHUD   = xproto.Window(0x400)
+		unmappedWin  = xproto.Window(0x500)
+		minKC        = xproto.Keycode(8)
+		maxKC        = xproto.Keycode(40)
+		perKC        = 4
+	)
+
+	// Dual-group keymap (Group 0 = English, Group 1 = Russian) with activeXKBGroup = 1!
+	keymap := make([]xproto.Keysym, (int(maxKC)-int(minKC)+1)*perKC)
+	setKey := func(kc int, g0, g0s, g1, g1s xproto.Keysym) {
+		base := (kc - int(minKC)) * perKC
+		keymap[base+0] = g0
+		keymap[base+1] = g0s
+		keymap[base+2] = g1
+		keymap[base+3] = g1s
+	}
+	setKey(9, keysymEscape, 0, keysymEscape, 0)
+	setKey(10, keysymShiftL, keysymShiftL, keysymShiftL, keysymShiftL)
+	setKey(11, keysymControlL, 0, keysymControlL, 0)
+	setKey(12, keysymSpace, keysymSpace, keysymSpace, keysymSpace)
+	setKey(13, 'h', 'H', 0x06d2, 0x06f2) // 'р' in Group 1!
+	setKey(14, 'i', 'I', 0x06db, 0x06fb) // 'ш' in Group 1!
+
+	srv := &fakeX11WireServer{
+		root:           rootWin,
+		minKC:          minKC,
+		maxKC:          maxKC,
+		perKC:          perKC,
+		keymap:         keymap,
+		activeXKBGroup: 1, // Non-Latin Group 1 active!
+		netActiveWin:   editorWin,
+		inputFocusWin:  editorWin,
+		clientList:     []xproto.Window{desktopLayer, editorWin, browserWin, overlayHUD, unmappedWin},
+	}
+
+	atomNormal := srv.intern("_NET_WM_WINDOW_TYPE_NORMAL")
+	atomDesktop := srv.intern("_NET_WM_WINDOW_TYPE_DESKTOP")
+	atomSkipTaskbar := srv.intern("_NET_WM_STATE_SKIP_TASKBAR")
+	atomSkipPager := srv.intern("_NET_WM_STATE_SKIP_PAGER")
+
+	srv.windows = map[xproto.Window]*fakeX11Win{
+		desktopLayer: {
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			bounds:   cua.Rect{X: 0, Y: 0, W: 1920, H: 1080},
+			title:    "Desktop Icons 1",
+			wmClass:  "Gjs",
+			types:    []xproto.Atom{atomDesktop},
+			states:   []xproto.Atom{atomSkipTaskbar, atomSkipPager},
+		},
+		editorWin: {
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			bounds:   cua.Rect{X: 0, Y: 0, W: 1920, H: 1080},
+			title:    "Code Editor",
+			wmClass:  "Editor",
+			types:    []xproto.Atom{atomNormal},
+		},
+		browserWin: {
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			bounds:   cua.Rect{X: 40, Y: 40, W: 1400, H: 900},
+			title:    "Workspace - Chromium",
+			wmClass:  "Chromium",
+			types:    []xproto.Atom{atomNormal},
+		},
+		browserChild: {
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			parent:   browserWin,
+			bounds:   cua.Rect{X: 40, Y: 80, W: 1400, H: 860},
+		},
+		overlayHUD: {
+			mapState: xproto.MapStateViewable,
+			winClass: xproto.WindowClassInputOutput,
+			bounds:   cua.Rect{X: 1500, Y: 960, W: 380, H: 80},
+			title:    "Status Overlay",
+			wmClass:  "Overlay",
+			types:    []xproto.Atom{atomNormal},
+			states:   []xproto.Atom{atomSkipTaskbar, atomSkipPager},
+		},
+		unmappedWin: {
+			mapState: xproto.MapStateUnmapped,
+			winClass: xproto.WindowClassInputOutput,
+			bounds:   cua.Rect{X: 10, Y: 10, W: 300, H: 200},
+			title:    "Hidden Helper",
+			wmClass:  "Helper",
+			types:    []xproto.Atom{atomNormal},
+		},
+	}
+
+	var wmSwitched atomic.Bool
+	srv.onActivateReq = func(s *fakeX11WireServer, target xproto.Window) {
+		// Simulate asynchronous EWMH WM taking 35ms to activate target and focusing its child subwindow.
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			s.mu.Lock()
+			s.netActiveWin = target
+			if target == browserWin {
+				s.inputFocusWin = browserChild
+			} else {
+				s.inputFocusWin = target
+			}
+			s.mu.Unlock()
+			wmSwitched.Store(true)
+		}()
+	}
+
+	b := startFakeX11WireServer(t, srv)
+	ctx := context.Background()
+
+	// 1. EWMH filtering excludes Desktop Icons, skip-taskbar+skip-pager overlay, and unmapped windows.
+	winsBefore, err := b.Windows(ctx)
+	if err != nil {
+		t.Fatalf("Windows() before focus failed: %v", err)
+	}
+	if len(winsBefore) != 2 || winsBefore[0].ID != "0x100" || !winsBefore[0].Focused || winsBefore[1].ID != "0x200" || winsBefore[1].Focused {
+		t.Fatalf("unexpected Windows() before focus: %+v", winsBefore)
+	}
+
+	// 2. FocusWindow waits until async WM updates _NET_ACTIVE_WINDOW and input focus lands on child subwindow!
+	if err := b.FocusWindow(ctx, "0x200"); err != nil {
+		t.Fatalf("FocusWindow(0x200) failed: %v", err)
+	}
+	if !wmSwitched.Load() {
+		t.Fatal("FocusWindow returned before async EWMH window manager completed focus switch")
+	}
+	srv.mu.Lock()
+	gotSource := srv.lastActiveSource
+	srv.mu.Unlock()
+	if gotSource != 2 {
+		t.Fatalf("expected _NET_ACTIVE_WINDOW source indication 2, got %d", gotSource)
+	}
+
+	winsAfter, err := b.Windows(ctx)
+	if err != nil {
+		t.Fatalf("Windows() after focus failed: %v", err)
+	}
+	if len(winsAfter) != 2 || winsAfter[0].Focused || !winsAfter[1].Focused {
+		t.Fatalf("expected 0x200 Focused=true immediately after FocusWindow, got %+v", winsAfter)
+	}
+
+	// 3. TypeText with Cyrillic + astral emoji 🚀 (0x0101f680) AND ASCII while activeXKBGroup == 1!
+	const wantPhrase = "Привет от кота 🚀 hi"
+	if err := b.TypeText(ctx, wantPhrase); err != nil {
+		t.Fatalf("TypeText(%q) failed: %v", wantPhrase, err)
+	}
+
+	// Verify GetKeyboardMapping round-trip on the X11 connection holds 0x0101f680 across all perKC columns!
+	rocketSym := xproto.Keysym(runeToKeysym('🚀'))
+	rep, err := xproto.GetKeyboardMapping(b.conn, minKC, byte(maxKC-minKC+1)).Reply()
+	if err != nil {
+		t.Fatalf("GetKeyboardMapping round-trip failed: %v", err)
+	}
+	foundRocketCols := 0
+	for kc := int(minKC); kc <= int(maxKC); kc++ {
+		base := (kc - int(minKC)) * int(rep.KeysymsPerKeycode)
+		if rep.Keysyms[base] == rocketSym {
+			for col := range int(rep.KeysymsPerKeycode) {
+				if rep.Keysyms[base+col] == rocketSym {
+					foundRocketCols++
+				}
+			}
+		}
+	}
+	if foundRocketCols != perKC {
+		t.Fatalf("expected 0x0101f680 mapped across all %d XKB columns in GetKeyboardMapping round-trip, got %d", perKC, foundRocketCols)
+	}
+
+	// Verify XTest KeyPress events decoded under activeXKBGroup == 1 match every rune of wantPhrase!
+	srv.mu.Lock()
+	gotSyms := append([]xproto.Keysym(nil), srv.typedKeysyms...)
+	srv.mu.Unlock()
+
+	wantRawSyms := textToKeysyms(wantPhrase)
+	wantSyms := make([]xproto.Keysym, len(wantRawSyms))
+	for i, s := range wantRawSyms {
+		wantSyms[i] = xproto.Keysym(s)
+	}
+	if !reflect.DeepEqual(gotSyms, wantSyms) {
+		t.Fatalf("XTest received keysyms under Group 1 = %#x, want %#x", gotSyms, wantSyms)
+	}
+
+	// 4. Close() restores all modified scratch keycodes to zero.
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+	srv.mu.Lock()
+	for kc := 15; kc <= int(maxKC); kc++ {
+		base := (kc - int(minKC)) * perKC
+		for col := range perKC {
+			if srv.keymap[base+col] != 0 {
+				srv.mu.Unlock()
+				t.Fatalf("scratch keycode %d col %d not restored on Close(): %#x", kc, col, srv.keymap[base+col])
+			}
+		}
+	}
+	srv.mu.Unlock()
 }

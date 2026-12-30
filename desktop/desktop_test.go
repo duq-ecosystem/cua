@@ -562,6 +562,7 @@ func TestActAllActionKindsAndUnsupported(t *testing.T) {
 		{Kind: cua.ActType, Text: " world"},
 		{Kind: cua.ActPress, Key: "Tab"},
 		{Kind: cua.ActSelect, Ref: "e2", Text: "Canada"},
+		{Kind: cua.ActWait, TimeoutMs: 10},
 		{Kind: cua.ActWaitSettle, TimeoutMs: 1},
 	}
 
@@ -838,4 +839,147 @@ func TestClampRect(t *testing.T) {
 	if empty := clampRect(cua.Rect{X: 5000, Y: 0, W: 100, H: 100}, bounds); empty != (cua.Rect{}) {
 		t.Fatalf("expected empty rect for out-of-bounds input, got %+v", empty)
 	}
+}
+
+func TestActWaitFixedDurationAndRealTimeTakeoverInterrupts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wait_holds_full_fixed_duration_unlike_wait_settle", func(t *testing.T) {
+		t.Parallel()
+		drv := newDriver(&fakePlatformBackend{})
+		start := time.Now()
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActWait, TimeoutMs: 90},
+		}, false, cua.Hooks{})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Act(wait) failed: %v", err)
+		}
+		if res.Completed != 1 || res.Interrupted {
+			t.Fatalf("expected Completed=1 and Interrupted=false, got %+v", res)
+		}
+		if elapsed < 80*time.Millisecond {
+			t.Fatalf("expected fixed wait >= 80ms, returned early in %v", elapsed)
+		}
+	})
+
+	t.Run("physical_mouse_takeover_interrupts_long_wait_within_poll_window", func(t *testing.T) {
+		t.Parallel()
+		backend := &fakePlatformBackend{
+			cursorX:  100,
+			cursorY:  100,
+			cursorOK: true,
+			elements: []rawElement{
+				{Role: "button", Name: "AfterTakeover", Bounds: cua.Rect{X: 10, Y: 10, W: 40, H: 20}},
+			},
+		}
+		drv := newDriver(backend)
+
+		go func() {
+			time.Sleep(70 * time.Millisecond)
+			backend.mu.Lock()
+			backend.cursorX = 140
+			backend.cursorY = 140
+			backend.mu.Unlock()
+		}()
+
+		start := time.Now()
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActClick, X: 100, Y: 100},
+			{Kind: cua.ActWait, TimeoutMs: 2500},
+			{Kind: cua.ActClick, X: 200, Y: 200},
+		}, false, cua.Hooks{})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected nil err on takeover during wait, got %v", err)
+		}
+		if !res.Interrupted || res.InterruptReason != "physical mouse moved" {
+			t.Fatalf("expected physical mouse moved interruption, got %+v", res)
+		}
+		if res.Completed != 1 {
+			t.Fatalf("expected Completed=1 (click completed, wait aborted mid-step), got %d", res.Completed)
+		}
+		if elapsed >= 750*time.Millisecond {
+			t.Fatalf("expected real-time abort during 2.5s wait, took %v", elapsed)
+		}
+		if res.Snapshot.ID == "" || len(res.Snapshot.Elements) != 1 {
+			t.Fatalf("expected fresh snapshot on interrupt, got %+v", res.Snapshot)
+		}
+		if len(backend.clicks) != 1 {
+			t.Fatalf("expected step 2 skipped, got clicks=%+v", backend.clicks)
+		}
+	})
+
+	t.Run("takeover_interrupts_active_wait_settle_by_canceling_step_context", func(t *testing.T) {
+		t.Parallel()
+		var seq atomic.Uint64
+		var stopRequested atomic.Bool
+		backend := &fakePlatformBackend{
+			settleProbe: func(context.Context) (uint64, error) {
+				// Continuously mutate digest so WaitSettle would otherwise block for full 4s budget.
+				return seq.Add(1), nil
+			},
+		}
+		drv := newDriver(backend)
+
+		go func() {
+			time.Sleep(70 * time.Millisecond)
+			stopRequested.Store(true)
+		}()
+
+		start := time.Now()
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActWaitSettle, TimeoutMs: 4000},
+		}, false, cua.Hooks{
+			ShouldInterrupt: func() (string, bool) {
+				if stopRequested.Load() {
+					return "operator pressed stop", true
+				}
+				return "", false
+			},
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected nil err on takeover during wait_settle, got %v", err)
+		}
+		if res.Completed != 0 || !res.Interrupted || res.InterruptReason != "operator pressed stop" {
+			t.Fatalf("expected Completed=0 Interrupted=true, got %+v", res)
+		}
+		if elapsed >= 750*time.Millisecond {
+			t.Fatalf("expected fast cancellation during 4s wait_settle, took %v", elapsed)
+		}
+		if res.Snapshot.ID == "" {
+			t.Fatal("expected fresh snapshot on wait_settle interrupt")
+		}
+	})
+
+	t.Run("takeover_during_final_instantaneous_step_reports_interrupted_true", func(t *testing.T) {
+		t.Parallel()
+		backend := &fakePlatformBackend{
+			cursorX:  50,
+			cursorY:  50,
+			cursorOK: true,
+			onClick: func(b *fakePlatformBackend, _, _ int, _ mouseButton, _ int) {
+				// Simulate human moving physical mouse right after the final step's click fires.
+				b.mu.Lock()
+				b.cursorX = 250
+				b.cursorY = 250
+				b.mu.Unlock()
+			},
+		}
+		drv := newDriver(backend)
+
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActClick, X: 80, Y: 90},
+		}, false, cua.Hooks{})
+		if err != nil {
+			t.Fatalf("expected nil err on post-final-step takeover, got %v", err)
+		}
+		if res.Completed != 1 || !res.Interrupted || res.InterruptReason != "physical mouse moved" {
+			t.Fatalf("expected Completed=1 Interrupted=true after final step mouse move, got %+v", res)
+		}
+		if res.Snapshot.ID == "" {
+			t.Fatal("expected fresh snapshot after final-step interrupt")
+		}
+	})
 }

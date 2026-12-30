@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/duq-ecosystem/cua"
 	"github.com/jezek/xgb"
@@ -24,7 +25,19 @@ type keyBinding struct {
 	shift   bool
 }
 
-const maxX11ScratchPoolSize = 8
+const (
+	maxX11ScratchPoolSize     = 32
+	x11ScratchReuseDrainDelay = 15 * time.Millisecond
+	x11FocusWaitTimeout       = 400 * time.Millisecond
+	x11FocusPollInterval      = 10 * time.Millisecond
+	maxX11TreeDepth           = 16
+	maxX11KBGroups            = 4
+
+	xkbExtensionName   = "XKEYBOARD"
+	xkbReqUseExtension = 0
+	xkbReqGetState     = 4
+	xkbUseCoreKbd      = 0x0100
+)
 
 type x11ScratchPool struct {
 	perKC    int
@@ -36,21 +49,91 @@ type x11ScratchPool struct {
 	next     int
 }
 
+type ewmhFilterAtoms struct {
+	typeDesktop   xproto.Atom
+	typeDock      xproto.Atom
+	typeTooltip   xproto.Atom
+	typeNotify    xproto.Atom
+	typeSplash    xproto.Atom
+	typeDropdown  xproto.Atom
+	typePopupMenu xproto.Atom
+	typeCombo     xproto.Atom
+	typeDND       xproto.Atom
+	typeUtility   xproto.Atom
+
+	stateHidden      xproto.Atom
+	stateSkipTaskbar xproto.Atom
+	stateSkipPager   xproto.Atom
+}
+
+func (a ewmhFilterAtoms) shouldIncludeWindow(mapState byte, winClass uint16, winTypes, winStates []xproto.Atom, isFocused bool) bool {
+	if mapState != xproto.MapStateViewable || winClass == xproto.WindowClassInputOnly {
+		return false
+	}
+	if a.stateHidden != 0 && slices.Contains(winStates, a.stateHidden) {
+		return false
+	}
+	for _, t := range winTypes {
+		if t == 0 {
+			continue
+		}
+		switch t {
+		case a.typeDesktop,
+			a.typeDock,
+			a.typeTooltip,
+			a.typeNotify,
+			a.typeSplash,
+			a.typeDropdown,
+			a.typePopupMenu,
+			a.typeCombo,
+			a.typeDND:
+			return false
+		}
+	}
+	skipTaskbar := a.stateSkipTaskbar != 0 && slices.Contains(winStates, a.stateSkipTaskbar)
+	if !isFocused && skipTaskbar {
+		isUtility := a.typeUtility != 0 && slices.Contains(winTypes, a.typeUtility)
+		skipPager := a.stateSkipPager != 0 && slices.Contains(winStates, a.stateSkipPager)
+		if isUtility || skipPager {
+			return false
+		}
+	}
+	return true
+}
+
 type linuxX11Backend struct {
 	conn   *xgb.Conn
 	setup  *xproto.SetupInfo
 	screen *xproto.ScreenInfo
 
-	atomNetClientList   xproto.Atom
-	atomNetActiveWindow xproto.Atom
-	atomNetWMName       xproto.Atom
-	atomUTF8String      xproto.Atom
-	atomWMName          xproto.Atom
-	atomWMClass         xproto.Atom
+	atomNetClientList            xproto.Atom
+	atomNetActiveWindow          xproto.Atom
+	atomNetWMName                xproto.Atom
+	atomUTF8String               xproto.Atom
+	atomWMName                   xproto.Atom
+	atomWMClass                  xproto.Atom
+	atomNetWMWindowType          xproto.Atom
+	atomNetWMWindowTypeDesktop   xproto.Atom
+	atomNetWMWindowTypeDock      xproto.Atom
+	atomNetWMWindowTypeTooltip   xproto.Atom
+	atomNetWMWindowTypeNotify    xproto.Atom
+	atomNetWMWindowTypeSplash    xproto.Atom
+	atomNetWMWindowTypeDropdown  xproto.Atom
+	atomNetWMWindowTypePopupMenu xproto.Atom
+	atomNetWMWindowTypeCombo     xproto.Atom
+	atomNetWMWindowTypeDND       xproto.Atom
+	atomNetWMWindowTypeUtility   xproto.Atom
+	atomNetWMState               xproto.Atom
+	atomNetWMStateHidden         xproto.Atom
+	atomNetWMStateSkipTaskbar    xproto.Atom
+	atomNetWMStateSkipPager      xproto.Atom
 
-	keyMu   sync.Mutex
-	keymap  map[xproto.Keysym]keyBinding
-	scratch *x11ScratchPool
+	hasXKB    bool
+	xkbOpcode byte
+
+	keyMu     sync.Mutex
+	groupMaps []map[xproto.Keysym]keyBinding
+	scratch   *x11ScratchPool
 }
 
 func openX11Backend(display string) (*linuxX11Backend, error) {
@@ -61,15 +144,22 @@ func openX11Backend(display string) (*linuxX11Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := xtest.Init(conn); err != nil {
+	b, err := initX11BackendConn(conn)
+	if err != nil {
 		conn.Close()
+		return nil, err
+	}
+	return b, nil
+}
+
+func initX11BackendConn(conn *xgb.Conn) (*linuxX11Backend, error) {
+	if err := xtest.Init(conn); err != nil {
 		return nil, fmt.Errorf("cua/desktop: XTEST extension unavailable: %w", err)
 	}
 
 	setup := xproto.Setup(conn)
 	screen := setup.DefaultScreen(conn)
 	if screen == nil {
-		conn.Close()
 		return nil, errors.New("cua/desktop: no X11 default screen")
 	}
 
@@ -89,33 +179,108 @@ func openX11Backend(display string) (*linuxX11Backend, error) {
 		{"UTF8_STRING", &b.atomUTF8String},
 		{"WM_NAME", &b.atomWMName},
 		{"WM_CLASS", &b.atomWMClass},
-	}
-	for _, a := range atoms {
-		atom, err := internX11Atom(conn, a.name)
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("cua/desktop: intern atom %s: %w", a.name, err)
-		}
-		*a.dst = atom
+		{"_NET_WM_WINDOW_TYPE", &b.atomNetWMWindowType},
+		{"_NET_WM_WINDOW_TYPE_DESKTOP", &b.atomNetWMWindowTypeDesktop},
+		{"_NET_WM_WINDOW_TYPE_DOCK", &b.atomNetWMWindowTypeDock},
+		{"_NET_WM_WINDOW_TYPE_TOOLTIP", &b.atomNetWMWindowTypeTooltip},
+		{"_NET_WM_WINDOW_TYPE_NOTIFICATION", &b.atomNetWMWindowTypeNotify},
+		{"_NET_WM_WINDOW_TYPE_SPLASH", &b.atomNetWMWindowTypeSplash},
+		{"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", &b.atomNetWMWindowTypeDropdown},
+		{"_NET_WM_WINDOW_TYPE_POPUP_MENU", &b.atomNetWMWindowTypePopupMenu},
+		{"_NET_WM_WINDOW_TYPE_COMBO", &b.atomNetWMWindowTypeCombo},
+		{"_NET_WM_WINDOW_TYPE_DND", &b.atomNetWMWindowTypeDND},
+		{"_NET_WM_WINDOW_TYPE_UTILITY", &b.atomNetWMWindowTypeUtility},
+		{"_NET_WM_STATE", &b.atomNetWMState},
+		{"_NET_WM_STATE_HIDDEN", &b.atomNetWMStateHidden},
+		{"_NET_WM_STATE_SKIP_TASKBAR", &b.atomNetWMStateSkipTaskbar},
+		{"_NET_WM_STATE_SKIP_PAGER", &b.atomNetWMStateSkipPager},
 	}
 
+	cookies := make([]xproto.InternAtomCookie, len(atoms))
+	for i, a := range atoms {
+		cookies[i] = xproto.InternAtom(conn, false, uint16(len(a.name)), a.name)
+	}
+	for i, a := range atoms {
+		rep, err := cookies[i].Reply()
+		if err != nil {
+			return nil, fmt.Errorf("cua/desktop: intern atom %s: %w", a.name, err)
+		}
+		*a.dst = rep.Atom
+	}
+
+	b.xkbOpcode, b.hasXKB = initXKBExtension(conn)
 	return b, nil
 }
 
-func internX11Atom(conn *xgb.Conn, name string) (xproto.Atom, error) {
-	rep, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
-	if err != nil {
-		return 0, err
+func initXKBExtension(conn *xgb.Conn) (byte, bool) {
+	rep, err := xproto.QueryExtension(conn, uint16(len(xkbExtensionName)), xkbExtensionName).Reply()
+	if err != nil || !rep.Present {
+		return 0, false
 	}
-	return rep.Atom, nil
+	req := []byte{
+		rep.MajorOpcode,
+		xkbReqUseExtension,
+		2, 0, // length in 4-byte units
+		1, 0, // wantedMajor = 1
+		0, 0, // wantedMinor = 0
+	}
+	cookie := conn.NewCookie(true, true)
+	conn.NewRequest(req, cookie)
+	buf, err := cookie.Reply()
+	if err != nil || len(buf) < 2 || buf[1] == 0 {
+		return 0, false
+	}
+	return rep.MajorOpcode, true
+}
+
+func (b *linuxX11Backend) activeXKBGroupLocked() int {
+	if !b.hasXKB || b.conn == nil {
+		return 0
+	}
+	req := []byte{
+		b.xkbOpcode,
+		xkbReqGetState,
+		2, 0, // length in 4-byte units
+		byte(xkbUseCoreKbd & 0xff), byte(xkbUseCoreKbd >> 8),
+		0, 0, // pad
+	}
+	cookie := b.conn.NewCookie(true, true)
+	b.conn.NewRequest(req, cookie)
+	buf, err := cookie.Reply()
+	if err != nil || len(buf) < 14 {
+		return 0
+	}
+	group := int(buf[12])
+	if group < 0 || group >= maxX11KBGroups {
+		return 0
+	}
+	return group
+}
+
+func (b *linuxX11Backend) ewmhAtoms() ewmhFilterAtoms {
+	return ewmhFilterAtoms{
+		typeDesktop:      b.atomNetWMWindowTypeDesktop,
+		typeDock:         b.atomNetWMWindowTypeDock,
+		typeTooltip:      b.atomNetWMWindowTypeTooltip,
+		typeNotify:       b.atomNetWMWindowTypeNotify,
+		typeSplash:       b.atomNetWMWindowTypeSplash,
+		typeDropdown:     b.atomNetWMWindowTypeDropdown,
+		typePopupMenu:    b.atomNetWMWindowTypePopupMenu,
+		typeCombo:        b.atomNetWMWindowTypeCombo,
+		typeDND:          b.atomNetWMWindowTypeDND,
+		typeUtility:      b.atomNetWMWindowTypeUtility,
+		stateHidden:      b.atomNetWMStateHidden,
+		stateSkipTaskbar: b.atomNetWMStateSkipTaskbar,
+		stateSkipPager:   b.atomNetWMStateSkipPager,
+	}
 }
 
 func (b *linuxX11Backend) Close() error {
 	b.keyMu.Lock()
 	if b.conn != nil && b.scratch != nil {
 		b.scratch.restore(
-			func(kc xproto.Keycode, perKC int, row []xproto.Keysym) {
-				_ = xproto.ChangeKeyboardMapping(b.conn, 1, kc, byte(perKC), row)
+			func(kc xproto.Keycode, perKC int, row []xproto.Keysym) error {
+				return xproto.ChangeKeyboardMappingChecked(b.conn, 1, kc, byte(perKC), row).Check()
 			},
 			b.conn.Sync,
 		)
@@ -136,15 +301,27 @@ func (b *linuxX11Backend) Windows(ctx context.Context) ([]Window, error) {
 	}
 
 	activeWin := b.activeWindow()
+	focusedSet := b.windowAncestors(activeWin)
 	winIDs, err := b.clientList()
 	if err != nil {
 		return nil, err
 	}
 
+	filter := b.ewmhAtoms()
 	wins := make([]Window, 0, len(winIDs))
 	for _, win := range winIDs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		attrs, err := xproto.GetWindowAttributes(b.conn, win).Reply()
+		if err != nil {
+			continue
+		}
+		isFocused := win == activeWin || focusedSet[win]
+		winTypes := b.getAtomList(win, b.atomNetWMWindowType)
+		winStates := b.getAtomList(win, b.atomNetWMState)
+		if !filter.shouldIncludeWindow(attrs.MapState, attrs.Class, winTypes, winStates, isFocused) {
+			continue
 		}
 		bounds, ok := b.windowBounds(win)
 		if !ok || bounds.W <= 0 || bounds.H <= 0 {
@@ -154,24 +331,83 @@ func (b *linuxX11Backend) Windows(ctx context.Context) ([]Window, error) {
 			ID:      fmt.Sprintf("0x%x", uint32(win)),
 			Title:   b.windowTitle(win),
 			App:     b.windowClass(win),
-			Focused: win == activeWin,
+			Focused: isFocused,
 			Bounds:  bounds,
 		})
 	}
 	return wins, nil
 }
 
-func (b *linuxX11Backend) activeWindow() xproto.Window {
+func (b *linuxX11Backend) netActiveWindow() xproto.Window {
 	if data, ok := b.getProperty(b.screen.Root, b.atomNetActiveWindow, xproto.AtomWindow); ok && len(data) >= 4 {
-		win := xproto.Window(binary.LittleEndian.Uint32(data[:4]))
-		if win != 0 {
-			return win
-		}
+		return xproto.Window(binary.LittleEndian.Uint32(data[:4]))
 	}
+	return 0
+}
+
+func (b *linuxX11Backend) inputFocusWindow() xproto.Window {
 	if rep, err := xproto.GetInputFocus(b.conn).Reply(); err == nil {
 		return rep.Focus
 	}
 	return 0
+}
+
+func (b *linuxX11Backend) activeWindow() xproto.Window {
+	if win := b.netActiveWindow(); win != 0 {
+		return win
+	}
+	return b.inputFocusWindow()
+}
+
+func (b *linuxX11Backend) windowAncestors(leaf xproto.Window) map[xproto.Window]bool {
+	if leaf <= xproto.Window(xproto.InputFocusPointerRoot) {
+		return nil
+	}
+	anc := make(map[xproto.Window]bool, 4)
+	cur := leaf
+	for range maxX11TreeDepth {
+		if cur <= xproto.Window(xproto.InputFocusPointerRoot) || cur == b.screen.Root || anc[cur] {
+			break
+		}
+		anc[cur] = true
+		tree, err := xproto.QueryTree(b.conn, cur).Reply()
+		if err != nil {
+			break
+		}
+		if tree.Parent == 0 || tree.Parent == tree.Root || tree.Parent == cur {
+			break
+		}
+		cur = tree.Parent
+	}
+	return anc
+}
+
+func (b *linuxX11Backend) windowIsOrDescendsFrom(candidate, ancestor xproto.Window) bool {
+	if candidate <= xproto.Window(xproto.InputFocusPointerRoot) || ancestor == 0 {
+		return false
+	}
+	if candidate == ancestor {
+		return true
+	}
+	return b.windowAncestors(candidate)[ancestor]
+}
+
+func (b *linuxX11Backend) hasFocusLanded(win xproto.Window) bool {
+	if win == 0 {
+		return false
+	}
+	netActive := b.netActiveWindow()
+	focus := b.inputFocusWindow()
+	if netActive != 0 {
+		if !b.windowIsOrDescendsFrom(netActive, win) {
+			return false
+		}
+		if focus <= xproto.Window(xproto.InputFocusPointerRoot) {
+			return true
+		}
+		return b.windowIsOrDescendsFrom(focus, win)
+	}
+	return b.windowIsOrDescendsFrom(focus, win)
 }
 
 func (b *linuxX11Backend) clientList() ([]xproto.Window, error) {
@@ -256,6 +492,21 @@ func (b *linuxX11Backend) getProperty(win xproto.Window, prop, typ xproto.Atom) 
 	return rep.Value, true
 }
 
+func (b *linuxX11Backend) getAtomList(win xproto.Window, prop xproto.Atom) []xproto.Atom {
+	data, ok := b.getProperty(win, prop, xproto.AtomAtom)
+	if !ok || len(data) < 4 {
+		return nil
+	}
+	atoms := make([]xproto.Atom, 0, len(data)/4)
+	for i := 0; i+4 <= len(data); i += 4 {
+		a := xproto.Atom(binary.LittleEndian.Uint32(data[i : i+4]))
+		if a != 0 {
+			atoms = append(atoms, a)
+		}
+	}
+	return atoms
+}
+
 func (b *linuxX11Backend) FocusWindow(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -264,7 +515,8 @@ func (b *linuxX11Backend) FocusWindow(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := xproto.GetWindowAttributes(b.conn, win).Reply(); err != nil {
+	attrs, err := xproto.GetWindowAttributes(b.conn, win).Reply()
+	if err != nil {
 		return fmt.Errorf("cua/desktop: X11 window %s unavailable: %w", id, err)
 	}
 
@@ -272,7 +524,7 @@ func (b *linuxX11Backend) FocusWindow(ctx context.Context, id string) error {
 		Format: 32,
 		Window: win,
 		Type:   b.atomNetActiveWindow,
-		Data:   xproto.ClientMessageDataUnionData32New([]uint32{1, xproto.TimeCurrentTime, 0, 0, 0}),
+		Data:   xproto.ClientMessageDataUnionData32New([]uint32{2, xproto.TimeCurrentTime, 0, 0, 0}),
 	}
 	_ = xproto.SendEvent(
 		b.conn,
@@ -282,9 +534,43 @@ func (b *linuxX11Backend) FocusWindow(ctx context.Context, id string) error {
 		string(ev.Bytes()),
 	)
 	_ = xproto.ConfigureWindow(b.conn, win, xproto.ConfigWindowStackMode, []uint32{xproto.StackModeAbove})
-	_ = xproto.SetInputFocus(b.conn, xproto.InputFocusPointerRoot, win, xproto.TimeCurrentTime)
+	if attrs.MapState == xproto.MapStateViewable {
+		_ = xproto.SetInputFocus(b.conn, xproto.InputFocusPointerRoot, win, xproto.TimeCurrentTime)
+	}
 	b.conn.Sync()
-	return nil
+
+	return waitFocusLanded(ctx, x11FocusWaitTimeout, x11FocusPollInterval, func() bool {
+		return b.hasFocusLanded(win)
+	})
+}
+
+func waitFocusLanded(ctx context.Context, timeout, interval time.Duration, landed func() bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if landed == nil || landed() || timeout <= 0 {
+		return nil
+	}
+	if interval <= 0 {
+		interval = x11FocusPollInterval
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return nil
+		case <-ticker.C:
+			if landed() {
+				return nil
+			}
+		}
+	}
 }
 
 func (b *linuxX11Backend) CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (image.Image, int, int, error) {
@@ -487,15 +773,16 @@ func (b *linuxX11Backend) TypeText(ctx context.Context, text string) error {
 		return err
 	}
 
+	group := b.activeXKBGroupLocked()
 	for _, sym := range textToKeysyms(text) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		binding, err := b.resolveKeysymLocked(xproto.Keysym(sym))
+		binding, err := b.resolveKeysymLocked(ctx, xproto.Keysym(sym), group, false)
 		if err != nil {
 			return err
 		}
-		if err := b.tapKeyLocked(nil, binding); err != nil {
+		if err := b.tapKeyLocked(group, nil, binding); err != nil {
 			return err
 		}
 	}
@@ -522,21 +809,22 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 		return err
 	}
 
+	group := b.activeXKBGroupLocked()
 	modCodes := make([]xproto.Keycode, 0, len(modSyms))
 	for _, ms := range modSyms {
-		mb, err := b.resolveKeysymLocked(xproto.Keysym(ms))
+		mb, err := b.resolveKeysymLocked(ctx, xproto.Keysym(ms), group, true)
 		if err != nil {
 			return err
 		}
 		modCodes = append(modCodes, mb.keycode)
 	}
 
-	targetBinding, err := b.resolveKeysymLocked(xproto.Keysym(targetSym))
+	targetBinding, err := b.resolveKeysymLocked(ctx, xproto.Keysym(targetSym), group, len(modSyms) > 0)
 	if err != nil {
 		return err
 	}
 
-	if err := b.tapKeyLocked(modCodes, targetBinding); err != nil {
+	if err := b.tapKeyLocked(group, modCodes, targetBinding); err != nil {
 		return err
 	}
 	b.conn.Sync()
@@ -572,7 +860,7 @@ func (b *linuxX11Backend) fakeKey(keycode xproto.Keycode, press bool) {
 }
 
 func (b *linuxX11Backend) ensureKeymapLocked() error {
-	if b.keymap != nil {
+	if b.groupMaps != nil {
 		return nil
 	}
 	minKC := b.setup.MinKeycode
@@ -590,14 +878,27 @@ func (b *linuxX11Backend) ensureKeymapLocked() error {
 		return errors.New("cua/desktop: empty X11 keyboard mapping")
 	}
 
-	km, scratch := buildX11Keymap(minKC, maxKC, perKC, rep.Keysyms)
-	b.keymap = km
+	groupMaps, scratch := buildX11Keymaps(minKC, maxKC, perKC, rep.Keysyms)
+	b.groupMaps = groupMaps
 	b.scratch = scratch
 	return nil
 }
 
 func buildX11Keymap(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Keysym) (map[xproto.Keysym]keyBinding, *x11ScratchPool) {
-	km := make(map[xproto.Keysym]keyBinding)
+	groups, pool := buildX11Keymaps(minKC, maxKC, perKC, keysyms)
+	if len(groups) == 0 {
+		return make(map[xproto.Keysym]keyBinding), pool
+	}
+	return groups[0], pool
+}
+
+func buildX11Keymaps(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Keysym) ([]map[xproto.Keysym]keyBinding, *x11ScratchPool) {
+	numGroups := max(1, min(maxX11KBGroups, (perKC+1)/2))
+	groups := make([]map[xproto.Keysym]keyBinding, numGroups)
+	for g := range numGroups {
+		groups[g] = make(map[xproto.Keysym]keyBinding)
+	}
+
 	pool := make([]xproto.Keycode, 0, maxX11ScratchPoolSize)
 	origRows := make(map[xproto.Keycode][]xproto.Keysym, maxX11ScratchPoolSize)
 
@@ -615,6 +916,11 @@ func buildX11Keymap(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Key
 			}
 		}
 		if empty {
+			// Skip evdev reserved keycode 8 when higher keycodes exist, since XKB evdev
+			// assigns no key name to keycode 8 (<ESC> starts at 9).
+			if kc == 8 && maxKC > 8 {
+				continue
+			}
 			if len(pool) < maxX11ScratchPoolSize {
 				code := xproto.Keycode(kc)
 				pool = append(pool, code)
@@ -622,14 +928,19 @@ func buildX11Keymap(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Key
 			}
 			continue
 		}
-		if row[0] != 0 {
-			if _, exists := km[row[0]]; !exists {
-				km[row[0]] = keyBinding{keycode: xproto.Keycode(kc), shift: false}
+
+		for g := range numGroups {
+			col0 := g * 2
+			col1 := col0 + 1
+			if col0 < perKC && row[col0] != 0 {
+				if _, exists := groups[g][row[col0]]; !exists {
+					groups[g][row[col0]] = keyBinding{keycode: xproto.Keycode(kc), shift: false}
+				}
 			}
-		}
-		if perKC > 1 && row[1] != 0 {
-			if _, exists := km[row[1]]; !exists {
-				km[row[1]] = keyBinding{keycode: xproto.Keycode(kc), shift: true}
+			if col1 < perKC && row[col1] != 0 {
+				if _, exists := groups[g][row[col1]]; !exists {
+					groups[g][row[col1]] = keyBinding{keycode: xproto.Keycode(kc), shift: true}
+				}
 			}
 		}
 	}
@@ -644,7 +955,7 @@ func buildX11Keymap(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Key
 		}
 	}
 
-	return km, &x11ScratchPool{
+	return groups, &x11ScratchPool{
 		perKC:    perKC,
 		pool:     pool,
 		origRows: origRows,
@@ -655,9 +966,11 @@ func buildX11Keymap(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Key
 }
 
 func (p *x11ScratchPool) resolve(
+	ctx context.Context,
 	sym xproto.Keysym,
-	changeFn func(kc xproto.Keycode, perKC int, row []xproto.Keysym),
+	changeFn func(kc xproto.Keycode, perKC int, row []xproto.Keysym) error,
 	syncFn func(),
+	drainFn func(context.Context) error,
 ) (keyBinding, error) {
 	if p == nil || len(p.pool) == 0 || p.perKC <= 0 {
 		return keyBinding{}, fmt.Errorf("cua/desktop: unmapped X11 keysym 0x%x", uint32(sym))
@@ -673,17 +986,24 @@ func (p *x11ScratchPool) resolve(
 		if syncFn != nil {
 			syncFn()
 		}
+		if drainFn != nil {
+			if err := drainFn(ctx); err != nil {
+				return keyBinding{}, err
+			}
+		}
 		delete(p.symToKC, oldSym)
+		delete(p.kcToSym, slot)
 	}
 
 	row := make([]xproto.Keysym, p.perKC)
-	row[0] = sym
-	if p.perKC > 1 {
-		row[1] = sym
+	for i := range row {
+		row[i] = sym
 	}
 
 	if changeFn != nil {
-		changeFn(slot, p.perKC, row)
+		if err := changeFn(slot, p.perKC, row); err != nil {
+			return keyBinding{}, fmt.Errorf("cua/desktop: ChangeKeyboardMapping keycode %d keysym 0x%x: %w", slot, uint32(sym), err)
+		}
 	}
 	if syncFn != nil {
 		syncFn()
@@ -696,7 +1016,7 @@ func (p *x11ScratchPool) resolve(
 }
 
 func (p *x11ScratchPool) restore(
-	changeFn func(kc xproto.Keycode, perKC int, row []xproto.Keysym),
+	changeFn func(kc xproto.Keycode, perKC int, row []xproto.Keysym) error,
 	syncFn func(),
 ) {
 	if p == nil || len(p.modified) == 0 || p.perKC <= 0 {
@@ -718,7 +1038,7 @@ func (p *x11ScratchPool) restore(
 			origRow = make([]xproto.Keysym, p.perKC)
 		}
 		if changeFn != nil {
-			changeFn(kc, p.perKC, origRow)
+			_ = changeFn(kc, p.perKC, origRow)
 		}
 	}
 	if syncFn != nil {
@@ -730,23 +1050,55 @@ func (p *x11ScratchPool) restore(
 	p.next = 0
 }
 
-func (b *linuxX11Backend) resolveKeysymLocked(sym xproto.Keysym) (keyBinding, error) {
+func (b *linuxX11Backend) lookupStaticKeysymLocked(sym xproto.Keysym, group int, allowGroup0Fallback bool) (keyBinding, bool) {
+	if group >= 0 && group < len(b.groupMaps) {
+		if binding, ok := b.groupMaps[group][sym]; ok {
+			return binding, true
+		}
+	}
+	if allowGroup0Fallback && group != 0 && len(b.groupMaps) > 0 {
+		if binding, ok := b.groupMaps[0][sym]; ok {
+			return binding, true
+		}
+	}
+	return keyBinding{}, false
+}
+
+func (b *linuxX11Backend) resolveKeysymLocked(ctx context.Context, sym xproto.Keysym, group int, allowGroup0Fallback bool) (keyBinding, error) {
 	if sym == 0 {
 		return keyBinding{}, errors.New("cua/desktop: zero X11 keysym")
 	}
-	if binding, ok := b.keymap[sym]; ok {
+	if binding, ok := b.lookupStaticKeysymLocked(sym, group, allowGroup0Fallback); ok {
 		return binding, nil
 	}
 	return b.scratch.resolve(
+		ctx,
 		sym,
-		func(kc xproto.Keycode, perKC int, row []xproto.Keysym) {
-			_ = xproto.ChangeKeyboardMapping(b.conn, 1, kc, byte(perKC), row)
+		func(kc xproto.Keycode, perKC int, row []xproto.Keysym) error {
+			return xproto.ChangeKeyboardMappingChecked(b.conn, 1, kc, byte(perKC), row).Check()
 		},
 		b.conn.Sync,
+		func(dctx context.Context) error {
+			return waitDurationContext(dctx, x11ScratchReuseDrainDelay)
+		},
 	)
 }
 
-func (b *linuxX11Backend) tapKeyLocked(modCodes []xproto.Keycode, binding keyBinding) error {
+func waitDurationContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (b *linuxX11Backend) tapKeyLocked(group int, modCodes []xproto.Keycode, binding keyBinding) error {
 	pressed := make([]xproto.Keycode, 0, len(modCodes)+1)
 	seen := make(map[xproto.Keycode]bool, len(modCodes)+1)
 	for _, mc := range modCodes {
@@ -756,7 +1108,7 @@ func (b *linuxX11Backend) tapKeyLocked(modCodes []xproto.Keycode, binding keyBin
 		}
 	}
 	if binding.shift {
-		shiftBinding, ok := b.keymap[xproto.Keysym(keysymShiftL)]
+		shiftBinding, ok := b.lookupStaticKeysymLocked(xproto.Keysym(keysymShiftL), group, true)
 		if !ok {
 			return errors.New("cua/desktop: Shift_L keycode not found in X11 keymap")
 		}
