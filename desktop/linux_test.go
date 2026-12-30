@@ -2266,13 +2266,17 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		t.Fatalf("RequestName(%s) = (%v, %v)", atspiRegistryDest, reply, rErr)
 	}
 
-	visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled) | (1 << atspiStateBitActive))
-	hiddenWord := uint32(1 << atspiStateBitEnabled)
+	// Authentic GTK4 (gtk/a11y/gtkatspicontext.c) state bitmask: sensitive GTK4 widgets
+	// set ATSPI_STATE_SENSITIVE without ATSPI_STATE_ENABLED, while disabled widgets set neither.
+	visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitSensitive) | (1 << atspiStateBitActive))
+	disabledVisWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing))
+	hiddenWord := uint32(1 << atspiStateBitSensitive)
 	srvName := srvConn.Names()[0]
 
-	// Simulate GTK4 (gtk/a11y/gtkatspicomponent.c):
+	// Simulate GTK4 (gtk/a11y/gtkatspicomponent.c & gtkatspicontext.c):
 	// GetExtents(0) hardcodes X=0, Y=0 for both the top-level frame and every child widget,
-	// while GetExtents(1) returns exact window-relative (wx, wy, w, h).
+	// while GetExtents(1) returns exact window-relative (wx, wy, w, h); text inputs expose
+	// raw D-Bus GetRoleName "text box" / "search box".
 	rootNode := &gtk4MockNode{
 		role:   "desktop frame",
 		name:   "main",
@@ -2314,7 +2318,7 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		},
 	}
 	displayNode := &gtk4MockNode{
-		role:         "document text",
+		role:         "text box", // GTK4 GTK_ACCESSIBLE_ROLE_TEXT_BOX -> GetRoleName "text box"
 		name:         "Result Display",
 		textVal:      "6×7=42",
 		states:       []uint32{visWord},
@@ -2330,10 +2334,11 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		children: []atspiObjRef{
 			{Name: srvName, Path: "/org/a11y/atspi/accessible/entry_expr"},
 			{Name: srvName, Path: "/org/a11y/atspi/accessible/btn_seven"},
+			{Name: srvName, Path: "/org/a11y/atspi/accessible/btn_undo_disabled"},
 		},
 	}
 	entryExpr := &gtk4MockNode{
-		role:         "entry",
+		role:         "search box", // GTK4 GTK_ACCESSIBLE_ROLE_SEARCH_BOX -> GetRoleName "search box"
 		name:         "Expression",
 		textVal:      "42",
 		states:       []uint32{visWord},
@@ -2341,11 +2346,18 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		winBounds:    atspiExtents{X: 20, Y: 130, W: 240, H: 36},
 	}
 	btnSeven := &gtk4MockNode{
-		role:         "push button",
+		role:         "button",
 		name:         "7",
 		states:       []uint32{visWord},
 		screenBounds: atspiExtents{X: 0, Y: 0, W: 68, H: 52},
 		winBounds:    atspiExtents{X: 20, Y: 220, W: 68, H: 52},
+	}
+	btnUndoDisabled := &gtk4MockNode{
+		role:         "button",
+		name:         "Undo",
+		states:       []uint32{disabledVisWord},
+		screenBounds: atspiExtents{X: 0, Y: 0, W: 68, H: 52},
+		winBounds:    atspiExtents{X: 180, Y: 220, W: 68, H: 52},
 	}
 	hiddenBtn := &gtk4MockNode{
 		role:         "push button",
@@ -2356,15 +2368,16 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 	}
 
 	for path, node := range map[dbus.ObjectPath]*gtk4MockNode{
-		atspiRootPath:                           rootNode,
-		"/org/a11y/atspi/accessible/gtk4app":    appNode,
-		"/org/a11y/atspi/accessible/calcwin":    calcWin,
-		"/org/a11y/atspi/accessible/outer_box":  outerBox,
-		"/org/a11y/atspi/accessible/display":    displayNode,
-		"/org/a11y/atspi/accessible/inner_grid": innerGrid,
-		"/org/a11y/atspi/accessible/entry_expr": entryExpr,
-		"/org/a11y/atspi/accessible/btn_seven":  btnSeven,
-		"/org/a11y/atspi/accessible/hidden_btn": hiddenBtn,
+		atspiRootPath:                                   rootNode,
+		"/org/a11y/atspi/accessible/gtk4app":            appNode,
+		"/org/a11y/atspi/accessible/calcwin":            calcWin,
+		"/org/a11y/atspi/accessible/outer_box":          outerBox,
+		"/org/a11y/atspi/accessible/display":            displayNode,
+		"/org/a11y/atspi/accessible/inner_grid":         innerGrid,
+		"/org/a11y/atspi/accessible/entry_expr":         entryExpr,
+		"/org/a11y/atspi/accessible/btn_seven":          btnSeven,
+		"/org/a11y/atspi/accessible/btn_undo_disabled":  btnUndoDisabled,
+		"/org/a11y/atspi/accessible/hidden_btn":         hiddenBtn,
 	} {
 		_ = srvConn.Export(node, path, atspiIfaceAccessible)
 		_ = srvConn.Export(node, path, atspiIfaceApplication)
@@ -2476,12 +2489,14 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 	wantByName := map[string]struct {
 		role   string
 		value  string
+		states []string
 		bounds cua.Rect
 	}{
 		"Calculator":     {role: "application", bounds: cua.Rect{X: 780, Y: 290, W: 360, H: 520}},
 		"Result Display": {role: "textbox", value: "6×7=42", bounds: cua.Rect{X: 800, Y: 338, W: 320, H: 64}},
-		"Expression":     {role: "textbox", value: "42", bounds: cua.Rect{X: 800, Y: 420, W: 240, H: 36}},
+		"Expression":     {role: "searchbox", value: "42", bounds: cua.Rect{X: 800, Y: 420, W: 240, H: 36}},
 		"7":              {role: "button", bounds: cua.Rect{X: 800, Y: 510, W: 68, H: 52}},
+		"Undo":           {role: "button", states: []string{"disabled"}, bounds: cua.Rect{X: 960, Y: 510, W: 68, H: 52}},
 	}
 	if len(winSnap.Elements) != len(wantByName) {
 		t.Fatalf("expected %d kept elements (generic boxes & hidden pruned), got %d: %+v", len(wantByName), len(winSnap.Elements), winSnap.Elements)
@@ -2492,8 +2507,8 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		if !exists {
 			t.Fatalf("unexpected element in GTK4 snapshot: %+v", el)
 		}
-		if el.Role != want.role || el.Value != want.value || el.Bounds != want.bounds {
-			t.Fatalf("element %q = %+v, want role=%q value=%q bounds=%+v", el.Name, el, want.role, want.value, want.bounds)
+		if el.Role != want.role || el.Value != want.value || el.Bounds != want.bounds || !reflect.DeepEqual(el.States, want.states) {
+			t.Fatalf("element %q = %+v, want role=%q value=%q states=%v bounds=%+v", el.Name, el, want.role, want.value, want.states, want.bounds)
 		}
 		if el.Name == "7" {
 			sevenRef = "@" + el.Ref

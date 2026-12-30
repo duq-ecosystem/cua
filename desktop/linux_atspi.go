@@ -1175,7 +1175,10 @@ func decodeATSPIStates(words []uint32) []string {
 	if hasATSPIState(words, atspiStateBitSelected) {
 		states = append(states, "selected")
 	}
-	if !hasATSPIState(words, atspiStateBitEnabled) {
+	// Per Freedesktop AtspiStateType and GTK4 (gtkatspicontext.c), sensitive GTK4
+	// controls set ATSPI_STATE_SENSITIVE without ATSPI_STATE_ENABLED, whereas disabled
+	// controls across GTK3/GTK4/Qt/Chromium clear both ENABLED and SENSITIVE.
+	if !hasATSPIState(words, atspiStateBitEnabled) && !hasATSPIState(words, atspiStateBitSensitive) {
 		states = append(states, "disabled")
 	}
 	return states
@@ -1197,6 +1200,9 @@ func isATSPIContainerRole(rawRole string) bool {
 		"landmark",
 		"section",
 		"generic",
+		"none",
+		"presentation",
+		"row group",
 		"unknown",
 		"redundant object":
 		return true
@@ -1207,7 +1213,7 @@ func isATSPIContainerRole(rawRole string) bool {
 
 func isATSPITopLevelWindowRole(role, title string) bool {
 	switch role {
-	case "frame", "window", "dialog", "alert":
+	case "frame", "window", "dialog", "alert", "alert dialog":
 		return true
 	case "filler", "application":
 		// Qt5/Qt6 exposes QMainWindow/QWidget top-level windows under application as titled filler nodes,
@@ -1222,9 +1228,14 @@ func isATSPITextRole(role string) bool {
 	switch role {
 	case "text",
 		"entry",
+		"text box",
+		"textbox",
+		"search box",
+		"searchbox",
 		"password text",
 		"document text",
 		"paragraph",
+		"comment",
 		"spin button",
 		"combo box",
 		"autocomplete",
@@ -1239,7 +1250,7 @@ func isATSPITextRole(role string) bool {
 
 func isATSPIValueRole(role string) bool {
 	switch role {
-	case "slider", "spin button", "progress bar", "scroll bar", "dial", "level bar":
+	case "slider", "spin button", "progress bar", "progressbar", "scroll bar", "scrollbar", "dial", "level bar", "meter":
 		return true
 	default:
 		return false
@@ -1257,26 +1268,34 @@ func normalizeATSPIRole(rawRole string) string {
 		return "checkbox"
 	case "radio button":
 		return "radio"
-	case "text", "entry", "password text", "document text":
+	case "text", "entry", "text box", "password text", "document text":
 		return "textbox"
+	case "search box":
+		return "searchbox"
 	case "combo box":
 		return "combobox"
 	case "menu item":
 		return "menuitem"
-	case "check menu item":
+	case "check menu item", "menu item checkbox":
 		return "menuitemcheckbox"
-	case "radio menu item":
+	case "radio menu item", "menu item radio":
 		return "menuitemradio"
 	case "page tab":
 		return "tab"
-	case "page tab list":
+	case "page tab list", "tab list":
 		return "tablist"
+	case "tab panel":
+		return "tabpanel"
 	case "list item":
 		return "listitem"
 	case "tree item":
 		return "treeitem"
-	case "table cell":
+	case "table cell", "grid cell":
 		return "cell"
+	case "alert dialog":
+		return "alertdialog"
+	case "img":
+		return "image"
 	case "":
 		return "unknown"
 	default:
