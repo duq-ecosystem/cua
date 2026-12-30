@@ -1,8 +1,10 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1559,5 +1561,122 @@ func TestActDynamicSPAWorkflowFilterModalAndMultiTab(t *testing.T) {
 	}
 	if err := eng.CloseTab(ctx, tab2.ID); err != nil {
 		t.Fatalf("CloseTab(tab2): %v", err)
+	}
+}
+
+func TestPresenceOverlayShadowDOMAXTreeAndVisionIsolation(t *testing.T) {
+	bin := findChromeBinary(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/page2" {
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>Second Presence Page</title></head><body style="margin:0;background:#ffffff"><button id="p2-btn" type="button">Continue</button></body></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>First Presence Page</title></head><body style="margin:0;background:#ffffff"><button id="top-right-btn" type="button" style="position:fixed;top:6px;right:8px;width:96px;height:28px">Corner Action</button></body></html>`))
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. Default headless mode must NOT mount presence DOM even when PresenceLabel is set.
+	headlessEng := New(Config{
+		Mode:          ModeManaged,
+		BinaryPath:    bin,
+		Headless:      true,
+		PresenceLabel: "Operator",
+	})
+	defer func() { _ = headlessEng.Close() }()
+
+	hTab, err := headlessEng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("headless OpenTab: %v", err)
+	}
+	hCheck, err := headlessEng.Act(ctx, hTab.ID, "", []Action{
+		{Kind: ActEvalJS, Text: `String(!!document.getElementById("__cua_presence_host"))`},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("headless eval_js: %v", err)
+	}
+	if hCheck.EvalOutput != "false" {
+		t.Fatalf("expected no presence host in headless mode, got %q", hCheck.EvalOutput)
+	}
+	_ = headlessEng.Close()
+
+	// 2. Presence-active engine mounts closed Shadow-DOM overlay, keeps AXTree & Vision screenshot clean,
+	//    allows clicking underlying corner buttons, survives navigation, and self-heals on DOM removal.
+	eng := New(Config{
+		Mode:                 ModeManaged,
+		BinaryPath:           bin,
+		Headless:             true,
+		PresenceLabel:        "AgentSession",
+		PresenceColor:        "#FF5500",
+		forcePresenceForTest: true,
+	})
+	defer func() { _ = eng.Close() }()
+
+	tab, err := eng.OpenTab(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("OpenTab: %v", err)
+	}
+
+	snap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab.ID, Vision: true, Marks: false})
+	if err != nil {
+		t.Fatalf("Snapshot(Vision=true, Marks=false): %v", err)
+	}
+	if len(snap.Elements) != 1 || snap.Elements[0].Name != "Corner Action" {
+		t.Fatalf("expected exactly 1 AXTree element ('Corner Action') with zero presence leakage, got %+v", snap.Elements)
+	}
+
+	// Verify vision screenshot hid the #FF5500 3px border during capture (pixel (1,1) on pure white page stays white).
+	img, err := jpeg.Decode(bytes.NewReader(snap.JPEG))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	r, g, b, _ := img.At(1, 1).RGBA()
+	if r>>8 < 240 || g>>8 < 240 || b>>8 < 240 {
+		t.Fatalf("expected clean white pixel at (1,1) without presence border bleed, got RGB=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+
+	// Verify overlay is immediately restored to display:block, closed shadowRoot is hidden from page JS,
+	// clicking the corner button directly underneath the top-right badge succeeds, and MutationObserver self-heals.
+	cornerRef := findRefByRoleAndName(t, snap.Elements, "button", "Corner Action")
+	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActEvalJS, Text: `(() => {
+			document.getElementById("top-right-btn").onclick = () => { window.__cornerClicked = true; };
+			const h = document.getElementById("__cua_presence_host");
+			const before = h ? { tag: h.tagName.toLowerCase(), shadowNull: h.shadowRoot === null, display: getComputedStyle(h).display } : null;
+			if (h) h.remove();
+			return JSON.stringify(before);
+		})()`},
+		{Kind: ActClick, Ref: cornerRef},
+		{Kind: ActEvalJS, Text: `JSON.stringify({ clicked: !!window.__cornerClicked, healed: !!document.getElementById("__cua_presence_host") })`},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("Act presence verification failed: %v", err)
+	}
+	if !strings.Contains(res.EvalOutput, `"clicked":true`) || !strings.Contains(res.EvalOutput, `"healed":true`) {
+		t.Fatalf("expected corner click and MutationObserver self-heal, got %s", res.EvalOutput)
+	}
+
+	// Navigate to /page2 and confirm AddScriptToEvaluateOnNewDocument re-mounts automatically.
+	navRes, err := eng.Act(ctx, tab.ID, res.Snapshot.ID, []Action{
+		{Kind: ActNavigate, Text: srv.URL + "/page2"},
+		{Kind: ActWaitSettle, TimeoutMs: 1000},
+		{Kind: ActEvalJS, Text: `(() => {
+			const h = document.getElementById("__cua_presence_host");
+			return JSON.stringify({ present: !!h, shadowNull: h ? h.shadowRoot === null : false, display: h ? getComputedStyle(h).display : "" });
+		})()`},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("ActNavigate on presence tab failed: %v", err)
+	}
+	for _, want := range []string{`"present":true`, `"shadowNull":true`, `"display":"block"`} {
+		if !strings.Contains(navRes.EvalOutput, want) {
+			t.Fatalf("after navigate EvalOutput missing %s; got %s", want, navRes.EvalOutput)
+		}
+	}
+	if len(navRes.Snapshot.Elements) != 1 || navRes.Snapshot.Elements[0].Name != "Continue" {
+		t.Fatalf("expected clean AXTree after navigate, got %+v", navRes.Snapshot.Elements)
 	}
 }

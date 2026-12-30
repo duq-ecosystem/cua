@@ -1045,12 +1045,30 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 	return nil
 }
 
-func (b *linuxX11Backend) CursorPos() (int, int, bool) {
-	rep, err := xproto.QueryPointer(b.conn, b.screen.Root).Reply()
-	if err != nil {
-		return 0, 0, false
+const x11PointerButtonsMask = uint16(
+	xproto.KeyButMaskButton1 |
+		xproto.KeyButMaskButton2 |
+		xproto.KeyButMaskButton3 |
+		xproto.KeyButMaskButton4 |
+		xproto.KeyButMaskButton5,
+)
+
+func (b *linuxX11Backend) PointerState() (int, int, bool, bool) {
+	conn := b.conn
+	if conn == nil || b.screen == nil {
+		return 0, 0, false, false
 	}
-	return int(rep.RootX), int(rep.RootY), true
+	rep, err := xproto.QueryPointer(conn, b.screen.Root).Reply()
+	if err != nil {
+		return 0, 0, false, false
+	}
+	pressed := (rep.Mask & x11PointerButtonsMask) != 0
+	return int(rep.RootX), int(rep.RootY), pressed, true
+}
+
+func (b *linuxX11Backend) CursorPos() (int, int, bool) {
+	x, y, _, ok := b.PointerState()
+	return x, y, ok
 }
 
 func (b *linuxX11Backend) fakeMotion(x, y int) {

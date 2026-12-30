@@ -142,6 +142,9 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 		}
 
 		stepEval, interrupted, reason, err := runActionStep(opCtx, step, target, batchTracker, hooks.ShouldInterrupt)
+		if err == nil && !interrupted && step.Kind == ActNavigate {
+			e.ensureTabPresence(opCtx)
+		}
 		releaseRemoteObject(opCtx, target.objectID)
 		cancel()
 		if interrupted {

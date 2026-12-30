@@ -46,7 +46,7 @@ snapshot=s1 title="Relay — Production Services" url=http://127.0.0.1:46593/ser
 | Round trips | One tool call per click/fill/key | Local action batches (`Act`) in a single call with refreshed post-action snapshot |
 | SPA re-renders | Blindly clicks stale coordinates or wrong node | Verifies `BackendNodeID` connectivity/bounds (browser) or `Verify` hook (desktop) before each step; returns a fresh snapshot on failure |
 | Synchronization | Fixed `sleep(2000)` guesses | Event-driven `wait_settle`: `MutationObserver` + CDP network/lifecycle events in browser, `AT-SPI2`/window-digest probing on desktop (no `time.Sleep` in production code, lint-enforced) |
-| Shared control | Agent fights the user for the mouse | `Hooks{OnStep, ShouldInterrupt}` plus automatic desktop `CursorDriftGuard` (12 px Euclidean default) to yield when a human moves the pointer |
+| Shared control | Agent fights the user for the mouse | `Hooks{OnStep, OnPause, ShouldInterrupt}` plus automatic 2-phase desktop `CursorDriftGuard` (48 px micro-jitter filter, 1.5s soft-pause auto-resume, instant click takeover) |
 | Packaging | Node/Python runtime, browser SDK, C bindings | Single `CGO_ENABLED=0` static binary (`linux/amd64`, `linux/arm64`, `windows/amd64`) |
 | Site restrictions | Built-in domain allow/blocklists or guardrails | None — zero URL blocklists or content filtering |
 

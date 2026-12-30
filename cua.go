@@ -134,9 +134,10 @@ type Action struct {
 	TimeoutMs int        `json:"timeout_ms,omitempty"`
 }
 
-// Hooks connects optional step observation and human-takeover interruption callbacks to an Act batch.
+// Hooks connects optional step observation, soft-pause signaling, and human-takeover interruption callbacks to an Act batch.
 type Hooks struct {
 	OnStep          func(index int, act Action, bounds *Rect)
+	OnPause         func(paused bool, reason string)
 	ShouldInterrupt func() (reason string, stop bool)
 }
 

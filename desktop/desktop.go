@@ -22,9 +22,22 @@ const (
 	// DefaultJPEGQuality is the default JPEG encoding quality for visual snapshots.
 	DefaultJPEGQuality = 80
 
-	// DefaultDriftThresholdPx is the default Euclidean pointer drift threshold in pixels
-	// beyond which CursorDriftGuard treats cursor movement as physical human takeover.
-	DefaultDriftThresholdPx = 12
+	// DefaultDriftThresholdPx is the default Euclidean pointer drift threshold in pixels.
+	// Unclicked drift at or below this threshold is treated as harmless micro-jitter;
+	// larger unclicked drift enters a temporary soft pause before auto-resuming or yielding.
+	DefaultDriftThresholdPx = 48
+
+	// DefaultSoftPauseQuiet is the quiet settle duration required before an unclicked
+	// pointer drift auto-resumes the remaining steps of an Act batch.
+	DefaultSoftPauseQuiet = 1500 * time.Millisecond
+
+	// DefaultMaxSoftPause is the maximum duration a soft pause waits while the pointer
+	// continues moving before escalating to a hard human-takeover interruption.
+	DefaultMaxSoftPause = 4500 * time.Millisecond
+
+	// DefaultSoftPauseSettlePx is the maximum pointer movement in pixels considered
+	// stationary while waiting for DefaultSoftPauseQuiet to elapse.
+	DefaultSoftPauseSettlePx = 8
 
 	maxCachedSnapshots    = 32
 	defaultExplicitWait   = time.Second
@@ -50,6 +63,12 @@ type Config struct {
 	MarkRenderer MarkRenderFunc
 	// DriftThresholdPx overrides DefaultDriftThresholdPx when positive.
 	DriftThresholdPx int
+	// SoftPauseQuiet overrides DefaultSoftPauseQuiet when positive.
+	SoftPauseQuiet time.Duration
+	// MaxSoftPause overrides DefaultMaxSoftPause when positive.
+	MaxSoftPause time.Duration
+	// SoftPauseDisabled disables soft-pause auto-resume so drift beyond DriftThresholdPx interrupts immediately.
+	SoftPauseDisabled bool
 }
 
 // Window describes a top-level graphical window on the desktop.
@@ -106,11 +125,11 @@ func OpenWithConfig(cfg Config) (Driver, error) {
 	return newDriverWithConfig(b, cfg), nil
 }
 
-// CursorDriftGuard detects unexpected physical pointer movement between automated steps
-// so an action batch yields cleanly when a human moves the mouse.
+// CursorDriftGuard detects unexpected physical pointer movement and physical mouse
+// clicks between automated steps so an action batch pauses or yields cleanly.
 type CursorDriftGuard struct {
 	mu          sync.Mutex
-	cursorFn    func() (int, int, bool)
+	pointerFn   func() (int, int, bool, bool)
 	thresholdPx int
 	lastX       int
 	lastY       int
@@ -120,13 +139,37 @@ type CursorDriftGuard struct {
 // NewCursorDriftGuard creates a thread-safe CursorDriftGuard sampling pointer position
 // via cursorFn. Non-positive thresholdPx values default to DefaultDriftThresholdPx.
 func NewCursorDriftGuard(cursorFn func() (int, int, bool), thresholdPx int) *CursorDriftGuard {
+	var pointerFn func() (int, int, bool, bool)
+	if cursorFn != nil {
+		pointerFn = func() (int, int, bool, bool) {
+			x, y, ok := cursorFn()
+			return x, y, false, ok
+		}
+	}
+	return NewPointerGuard(pointerFn, thresholdPx)
+}
+
+// NewPointerGuard creates a thread-safe CursorDriftGuard sampling pointer coordinates
+// and physical mouse button state via pointerFn.
+func NewPointerGuard(pointerFn func() (int, int, bool, bool), thresholdPx int) *CursorDriftGuard {
 	if thresholdPx <= 0 {
 		thresholdPx = DefaultDriftThresholdPx
 	}
 	return &CursorDriftGuard{
-		cursorFn:    cursorFn,
+		pointerFn:   pointerFn,
 		thresholdPx: thresholdPx,
 	}
+}
+
+// Sample queries the current pointer position and physical button state.
+func (g *CursorDriftGuard) Sample() (x, y int, buttonPressed, ok bool) {
+	g.mu.Lock()
+	fn := g.pointerFn
+	g.mu.Unlock()
+	if fn == nil {
+		return 0, 0, false, false
+	}
+	return fn()
 }
 
 // Record stores (x, y) as the latest expected pointer coordinates.
@@ -141,10 +184,7 @@ func (g *CursorDriftGuard) Record(x, y int) {
 // SeedFromCursor samples the current pointer position and records it as the baseline
 // when available.
 func (g *CursorDriftGuard) SeedFromCursor() {
-	if g.cursorFn == nil {
-		return
-	}
-	cx, cy, ok := g.cursorFn()
+	cx, cy, _, ok := g.Sample()
 	if !ok {
 		return
 	}
@@ -160,37 +200,54 @@ func (g *CursorDriftGuard) Reset() {
 	g.hasBaseline = false
 }
 
-// ShouldInterrupt samples the current cursor position and reports whether it moved
-// farther than the configured Euclidean threshold from the last recorded position.
-func (g *CursorDriftGuard) ShouldInterrupt() (reason string, stop bool) {
+// CheckState samples the pointer and reports whether a physical button is pressed or
+// the pointer drifted beyond the configured Euclidean threshold from the last recorded baseline.
+func (g *CursorDriftGuard) CheckState() (x, y int, drifted, buttonPressed, ok bool) {
 	g.mu.Lock()
 	hasBaseline := g.hasBaseline
 	lastX := g.lastX
 	lastY := g.lastY
 	threshold := g.thresholdPx
-	cursorFn := g.cursorFn
+	fn := g.pointerFn
 	g.mu.Unlock()
 
-	if !hasBaseline || cursorFn == nil {
-		return "", false
+	if fn == nil {
+		return 0, 0, false, false, false
 	}
-	cx, cy, ok := cursorFn()
-	if !ok {
-		return "", false
+	cx, cy, pressed, sampleOK := fn()
+	if !sampleOK {
+		return 0, 0, false, false, false
+	}
+	if !hasBaseline {
+		return cx, cy, false, pressed, true
 	}
 	dx := cx - lastX
 	dy := cy - lastY
-	if dx*dx+dy*dy > threshold*threshold {
+	return cx, cy, dx*dx+dy*dy > threshold*threshold, pressed, true
+}
+
+// ShouldInterrupt samples the current pointer state and reports whether a physical
+// button is pressed or the pointer moved farther than the configured Euclidean threshold.
+func (g *CursorDriftGuard) ShouldInterrupt() (reason string, stop bool) {
+	_, _, drifted, pressed, ok := g.CheckState()
+	if !ok {
+		return "", false
+	}
+	if pressed {
+		return "physical mouse clicked", true
+	}
+	if drifted {
 		return "physical mouse moved", true
 	}
 	return "", false
 }
 
-// WrapHooks returns a copy of h that preserves OnStep and checks h.ShouldInterrupt
-// before checking the guard's ShouldInterrupt.
+// WrapHooks returns a copy of h that preserves OnStep and OnPause and checks
+// h.ShouldInterrupt before checking the guard's ShouldInterrupt.
 func (g *CursorDriftGuard) WrapHooks(h cua.Hooks) cua.Hooks {
 	return cua.Hooks{
-		OnStep: h.OnStep,
+		OnStep:  h.OnStep,
+		OnPause: h.OnPause,
 		ShouldInterrupt: func() (string, bool) {
 			if h.ShouldInterrupt != nil {
 				if reason, stop := h.ShouldInterrupt(); stop {
@@ -232,6 +289,7 @@ type platformBackend interface {
 	PressKey(ctx context.Context, key string) error
 	WaitSettle(ctx context.Context, windowID string, timeout time.Duration) error
 	CursorPos() (x, y int, ok bool)
+	PointerState() (x, y int, buttonPressed, ok bool)
 	Close() error
 }
 
@@ -242,9 +300,12 @@ type cachedSnapshot struct {
 }
 
 type driver struct {
-	backend          platformBackend
-	markRenderer     MarkRenderFunc
-	driftThresholdPx int
+	backend           platformBackend
+	markRenderer      MarkRenderFunc
+	driftThresholdPx  int
+	softPauseQuiet    time.Duration
+	maxSoftPause      time.Duration
+	softPauseDisabled bool
 
 	mu     sync.Mutex
 	nextID uint64
@@ -265,11 +326,22 @@ func newDriverWithConfig(b platformBackend, cfg Config) *driver {
 	if threshold <= 0 {
 		threshold = DefaultDriftThresholdPx
 	}
+	quiet := cfg.SoftPauseQuiet
+	if quiet <= 0 {
+		quiet = DefaultSoftPauseQuiet
+	}
+	maxPause := cfg.MaxSoftPause
+	if maxPause <= 0 {
+		maxPause = DefaultMaxSoftPause
+	}
 	return &driver{
-		backend:          b,
-		markRenderer:     renderer,
-		driftThresholdPx: threshold,
-		snaps:            make(map[string]*cachedSnapshot),
+		backend:           b,
+		markRenderer:      renderer,
+		driftThresholdPx:  threshold,
+		softPauseQuiet:    quiet,
+		maxSoftPause:      maxPause,
+		softPauseDisabled: cfg.SoftPauseDisabled,
+		snaps:             make(map[string]*cachedSnapshot),
 	}
 }
 
@@ -283,6 +355,10 @@ func (d *driver) FocusWindow(ctx context.Context, id string) error {
 
 func (d *driver) CursorPos() (int, int, bool) {
 	return d.backend.CursorPos()
+}
+
+func (d *driver) PointerState() (int, int, bool, bool) {
+	return d.backend.PointerState()
 }
 
 func (d *driver) Close() error {
@@ -384,9 +460,11 @@ func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapsh
 }
 
 func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error) {
-	drift := NewCursorDriftGuard(d.CursorPos, d.driftThresholdPx)
+	drift := NewPointerGuard(d.PointerState, d.driftThresholdPx)
 	drift.SeedFromCursor()
-	effectiveHooks := drift.WrapHooks(hooks)
+	checkGuard := func() (string, bool) {
+		return d.evalPointerGuard(ctx, drift, hooks)
+	}
 
 	var snap *cachedSnapshot
 	var targetWindowID string
@@ -421,23 +499,25 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 			return cua.ActResult{Completed: i, Snapshot: fresh}, err
 		}
 
-		if effectiveHooks.ShouldInterrupt != nil {
-			if reason, stop := effectiveHooks.ShouldInterrupt(); stop {
-				fresh, snapErr := d.Snapshot(ctx, freshOpts)
-				if snapErr != nil {
-					return cua.ActResult{
-						Completed:       i,
-						Interrupted:     true,
-						InterruptReason: reason,
-					}, snapErr
-				}
+		if reason, stop := checkGuard(); stop {
+			fresh, snapErr := d.Snapshot(ctx, freshOpts)
+			if snapErr != nil {
 				return cua.ActResult{
 					Completed:       i,
 					Interrupted:     true,
 					InterruptReason: reason,
-					Snapshot:        fresh,
-				}, nil
+				}, snapErr
 			}
+			return cua.ActResult{
+				Completed:       i,
+				Interrupted:     true,
+				InterruptReason: reason,
+				Snapshot:        fresh,
+			}, nil
+		}
+		if err := ctx.Err(); err != nil {
+			fresh, _ := d.Snapshot(ctx, freshOpts)
+			return cua.ActResult{Completed: i, Snapshot: fresh}, err
 		}
 
 		ref := strings.TrimPrefix(step.Ref, "@")
@@ -477,11 +557,11 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 			boundsPtr = &b
 		}
 
-		if effectiveHooks.OnStep != nil {
-			effectiveHooks.OnStep(i, step, boundsPtr)
+		if hooks.OnStep != nil {
+			hooks.OnStep(i, step, boundsPtr)
 		}
 
-		interruptReason, interrupted, err := d.execStep(ctx, targetWindowID, step, tx, ty, hasTarget, drift, effectiveHooks.ShouldInterrupt)
+		interruptReason, interrupted, err := d.execStep(ctx, targetWindowID, step, tx, ty, hasTarget, drift, checkGuard)
 		if err != nil {
 			fresh, _ := d.Snapshot(ctx, freshOpts)
 			return cua.ActResult{Completed: i, Snapshot: fresh}, err
@@ -504,8 +584,8 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 		}
 	}
 
-	if len(steps) > 0 && effectiveHooks.ShouldInterrupt != nil {
-		if reason, stop := effectiveHooks.ShouldInterrupt(); stop {
+	if len(steps) > 0 {
+		if reason, stop := checkGuard(); stop {
 			fresh, snapErr := d.Snapshot(ctx, freshOpts)
 			if snapErr != nil {
 				return cua.ActResult{
@@ -521,6 +601,10 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 				Snapshot:        fresh,
 			}, nil
 		}
+		if err := ctx.Err(); err != nil {
+			fresh, _ := d.Snapshot(ctx, freshOpts)
+			return cua.ActResult{Completed: len(steps), Snapshot: fresh}, err
+		}
 	}
 
 	fresh, err := d.Snapshot(ctx, freshOpts)
@@ -531,6 +615,77 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 		Completed: len(steps),
 		Snapshot:  fresh,
 	}, nil
+}
+
+func (d *driver) evalPointerGuard(ctx context.Context, drift *CursorDriftGuard, hooks cua.Hooks) (string, bool) {
+	if ctx.Err() != nil {
+		return "", false
+	}
+	if hooks.ShouldInterrupt != nil {
+		if reason, stop := hooks.ShouldInterrupt(); stop {
+			return reason, true
+		}
+	}
+	cx, cy, drifted, pressed, ok := drift.CheckState()
+	if !ok {
+		return "", false
+	}
+	if pressed {
+		return "physical mouse clicked", true
+	}
+	if !drifted {
+		return "", false
+	}
+	if d.softPauseDisabled || d.softPauseQuiet <= 0 || d.maxSoftPause <= 0 {
+		return "physical mouse moved", true
+	}
+
+	if hooks.OnPause != nil {
+		hooks.OnPause(true, "physical mouse moved")
+	}
+
+	poll := min(interruptPollInterval, max(5*time.Millisecond, d.softPauseQuiet/4))
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	pauseStart := time.Now()
+	quietSince := pauseStart
+	anchorX, anchorY := cx, cy
+	const settleSq = DefaultSoftPauseSettlePx * DefaultSoftPauseSettlePx
+
+	for {
+		select {
+		case <-ctx.Done():
+			return "", false
+		case now := <-ticker.C:
+			if hooks.ShouldInterrupt != nil {
+				if reason, stop := hooks.ShouldInterrupt(); stop {
+					return reason, true
+				}
+			}
+			nx, ny, btnDown, sampleOK := drift.Sample()
+			if sampleOK {
+				if btnDown {
+					return "physical mouse clicked", true
+				}
+				mdx := nx - anchorX
+				mdy := ny - anchorY
+				if mdx*mdx+mdy*mdy > settleSq {
+					anchorX, anchorY = nx, ny
+					quietSince = now
+				} else if now.Sub(quietSince) >= d.softPauseQuiet {
+					drift.Record(nx, ny)
+					if hooks.OnPause != nil {
+						hooks.OnPause(false, "")
+					}
+					return "", false
+				}
+			}
+			if now.Sub(pauseStart) >= d.maxSoftPause {
+				return "physical mouse moved", true
+			}
+		}
+	}
 }
 
 func (d *driver) execStep(

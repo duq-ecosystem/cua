@@ -59,6 +59,7 @@ type linuxDisplayBackend interface {
 	TypeText(ctx context.Context, text string) error
 	PressKey(ctx context.Context, key string) error
 	CursorPos() (x, y int, ok bool)
+	PointerState() (x, y int, buttonPressed, ok bool)
 	Close() error
 }
 
@@ -683,6 +684,10 @@ func absInt(v int) int {
 
 func (b *linuxBackend) CursorPos() (int, int, bool) {
 	return b.display.CursorPos()
+}
+
+func (b *linuxBackend) PointerState() (int, int, bool, bool) {
+	return b.display.PointerState()
 }
 
 func (b *linuxBackend) Close() error {

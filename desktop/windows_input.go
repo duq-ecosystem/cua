@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	procSendInput    = user32DLL.NewProc("SendInput")
-	procGetCursorPos = user32DLL.NewProc("GetCursorPos")
+	procSendInput        = user32DLL.NewProc("SendInput")
+	procGetCursorPos     = user32DLL.NewProc("GetCursorPos")
+	procGetAsyncKeyState = user32DLL.NewProc("GetAsyncKeyState")
 )
 
 const (
@@ -265,4 +266,18 @@ func (b *windowsBackend) CursorPos() (int, int, bool) {
 		return 0, 0, false
 	}
 	return int(pt.x), int(pt.y), true
+}
+
+func (b *windowsBackend) PointerState() (int, int, bool, bool) {
+	x, y, ok := b.CursorPos()
+	if !ok {
+		return 0, 0, false, false
+	}
+	pressed := isWin32VKDown(0x01) || isWin32VKDown(0x02) || isWin32VKDown(0x04)
+	return x, y, pressed, true
+}
+
+func isWin32VKDown(vk uintptr) bool {
+	r1, _, _ := procGetAsyncKeyState.Call(vk)
+	return (uint16(r1) & 0x8000) != 0
 }

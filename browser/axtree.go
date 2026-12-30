@@ -83,7 +83,7 @@ var proseTextRoles = map[string]struct{}{
 
 const maxProseTextRunes = 1200
 
-func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions) (cua.Snapshot, map[string]nodeEntry, error) {
+func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions, hidePresence bool) (cua.Snapshot, map[string]nodeEntry, error) {
 	vpW, vpH, err := queryViewport(opCtx)
 	if err != nil {
 		return cua.Snapshot{}, nil, err
@@ -118,9 +118,15 @@ func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions)
 	}
 
 	if opts.Vision {
+		if hidePresence {
+			setTabPresenceVisible(opCtx, false)
+		}
 		shotRes, err := chromedp.Call(opCtx, page.CaptureScreenshot, page.CaptureScreenshotParams{
 			Format: page.CaptureScreenshotFormatPng,
 		})
+		if hidePresence {
+			setTabPresenceVisible(opCtx, true)
+		}
 		if err != nil {
 			return cua.Snapshot{}, nil, fmt.Errorf("browser: capture screenshot: %w", err)
 		}

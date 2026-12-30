@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/duq-ecosystem/cua"
@@ -32,13 +33,14 @@ type SnapshotOptions struct {
 }
 
 type tabSession struct {
-	id           string
-	mu           sync.Mutex
-	ctx          context.Context
-	cancel       context.CancelFunc
-	latestSnapID string
-	snapOrder    []string
-	snapshots    map[string]map[string]nodeEntry
+	id               string
+	mu               sync.Mutex
+	ctx              context.Context
+	cancel           context.CancelFunc
+	presenceScriptID page.ScriptIdentifier
+	latestSnapID     string
+	snapOrder        []string
+	snapshots        map[string]map[string]nodeEntry
 }
 
 func (e *Engine) activeBrowserSession(callerCtx context.Context) (context.Context, bool, error) {
@@ -237,10 +239,13 @@ func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
 		}
 	}
 
+	e.installTabPresence(opCtx, ts)
+
 	if targetURL := strings.TrimSpace(rawURL); targetURL != "" && targetURL != "about:blank" {
 		if err := chromedp.Do(opCtx, chromedp.Navigate(targetURL)); err != nil {
 			return Tab{}, fmt.Errorf("browser: navigate %q: %w", targetURL, err)
 		}
+		e.ensureTabPresence(opCtx)
 	}
 
 	curURL, err := chromedp.Run(opCtx, chromedp.Location())
@@ -451,7 +456,7 @@ func (e *Engine) captureAndStoreSnapshotLocked(callerCtx context.Context, ts *ta
 	defer cancel()
 
 	snapID := fmt.Sprintf("s%d", e.snapSeq.Add(1))
-	snap, refs, err := captureSnapshot(opCtx, snapID, opts)
+	snap, refs, err := captureSnapshot(opCtx, snapID, opts, e.presenceActive())
 	if err != nil {
 		return cua.Snapshot{}, err
 	}
@@ -598,5 +603,12 @@ func (e *Engine) attachExistingTarget(callerCtx, browserCtx context.Context, tar
 		e.activeTabID = targetID
 	}
 	e.mu.Unlock()
+
+	ts.mu.Lock()
+	initOpCtx, initOpCancel := deriveOpContext(ts.ctx, callerCtx)
+	e.installTabPresence(initOpCtx, ts)
+	initOpCancel()
+	ts.mu.Unlock()
+
 	return ts, nil
 }

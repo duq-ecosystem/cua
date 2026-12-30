@@ -32,6 +32,14 @@ type Config struct {
 	UserDataDir string
 	CDPEndpoint string
 	Headless    bool
+	// PresenceLabel enables a non-interactive visual presence border and corner badge on
+	// headed tabs when non-empty (ignored when Headless is true).
+	PresenceLabel string
+	// PresenceColor sets the CSS color of the presence border and indicator dot
+	// (defaults to "#F59E0B" when PresenceLabel is non-empty and PresenceColor is empty).
+	PresenceColor string
+
+	forcePresenceForTest bool
 }
 
 // Engine manages a Chromium session (managed or attached) and exposes tab, snapshot, and action operations.
@@ -364,6 +372,9 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 
 	for _, ts := range tabs {
+		if attach {
+			e.removeTabPresence(ts)
+		}
 		if ts.cancel != nil {
 			ts.cancel()
 		}

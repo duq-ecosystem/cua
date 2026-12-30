@@ -387,6 +387,10 @@ func (b *linuxWaylandBackend) CursorPos() (int, int, bool) {
 	return 0, 0, false
 }
 
+func (b *linuxWaylandBackend) PointerState() (int, int, bool, bool) {
+	return 0, 0, false, false
+}
+
 func (b *linuxWaylandBackend) withSession(ctx context.Context, fn func(dbus.ObjectPath, uint32) error) error {
 	sess, streamID, err := b.ensureSession(ctx)
 	if err != nil {

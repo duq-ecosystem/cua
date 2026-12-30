@@ -48,9 +48,10 @@ type fakePlatformBackend struct {
 	captureOriginY int
 	captureErr     error
 
-	cursorX  int
-	cursorY  int
-	cursorOK bool
+	cursorX       int
+	cursorY       int
+	cursorOK      bool
+	buttonPressed bool
 
 	moves   []image.Point
 	clicks  []recordedClick
@@ -174,6 +175,12 @@ func (b *fakePlatformBackend) CursorPos() (int, int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.cursorX, b.cursorY, b.cursorOK
+}
+
+func (b *fakePlatformBackend) PointerState() (int, int, bool, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cursorX, b.cursorY, b.buttonPressed, b.cursorOK
 }
 
 func (b *fakePlatformBackend) Close() error {
@@ -441,17 +448,17 @@ func TestActPhysicalMouseTakeoverMidBatch(t *testing.T) {
 		cursorX:  10,
 		cursorY:  20,
 		cursorOK: true,
-		onClick: func(b *fakePlatformBackend, x, y int, _ mouseButton, _ int) {
-			// Simulate physical human mouse takeover immediately after step 0 clicks (100, 200).
+		onClick: func(b *fakePlatformBackend, _, _ int, _ mouseButton, _ int) {
+			// Simulate deliberate physical human mouse takeover immediately after step 0 clicks (100, 200).
 			b.mu.Lock()
-			b.cursorX = 130
+			b.cursorX = 180
 			b.cursorY = 200
 			b.cursorOK = true
 			b.mu.Unlock()
 		},
 	}
 
-	drv := newDriver(backend)
+	drv := newDriverWithConfig(backend, Config{SoftPauseDisabled: true})
 	res, err := drv.Act(ctx, "", []cua.Action{
 		{Kind: cua.ActClick, X: 100, Y: 200},
 		{Kind: cua.ActClick, X: 300, Y: 400},
@@ -472,6 +479,185 @@ func TestActPhysicalMouseTakeoverMidBatch(t *testing.T) {
 	if len(backend.clicks) != 1 || len(backend.typed) != 0 {
 		t.Fatalf("expected steps 1 and 2 skipped, clicks=%+v typed=%+v", backend.clicks, backend.typed)
 	}
+}
+
+func TestActTwoPhasePointerGuard(t *testing.T) {
+	t.Parallel()
+
+	t.Run("micro_jitter_within_48px_continues_without_pause", func(t *testing.T) {
+		t.Parallel()
+		backend := &fakePlatformBackend{
+			cursorX:  10,
+			cursorY:  20,
+			cursorOK: true,
+			onClick: func(b *fakePlatformBackend, x, y int, _ mouseButton, _ int) {
+				if x == 100 && y == 200 {
+					// 30px accidental table vibration (<= 48px threshold) with no click.
+					b.mu.Lock()
+					b.cursorX = 130
+					b.cursorY = 200
+					b.mu.Unlock()
+				}
+			},
+		}
+		var pauseCalls int
+		drv := newDriver(backend)
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActClick, X: 100, Y: 200},
+			{Kind: cua.ActClick, X: 300, Y: 400},
+		}, false, cua.Hooks{
+			OnPause: func(bool, string) { pauseCalls++ },
+		})
+		if err != nil {
+			t.Fatalf("Act failed: %v", err)
+		}
+		if res.Interrupted || res.Completed != 2 || pauseCalls != 0 {
+			t.Fatalf("expected seamless completion with 0 pauses, got res=%+v pauses=%d", res, pauseCalls)
+		}
+	})
+
+	t.Run("accidental_bump_soft_pauses_and_auto_resumes_when_quiet", func(t *testing.T) {
+		t.Parallel()
+		backend := &fakePlatformBackend{
+			cursorX:  10,
+			cursorY:  20,
+			cursorOK: true,
+			onClick: func(b *fakePlatformBackend, x, y int, _ mouseButton, _ int) {
+				if x == 100 && y == 200 {
+					// 140px accidental mouse bump without any button press, then hand lets go.
+					b.mu.Lock()
+					b.cursorX = 240
+					b.cursorY = 200
+					b.mu.Unlock()
+				}
+			},
+		}
+		var events []bool
+		var reasons []string
+		drv := newDriverWithConfig(backend, Config{
+			SoftPauseQuiet: 60 * time.Millisecond,
+			MaxSoftPause:   400 * time.Millisecond,
+		})
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActClick, X: 100, Y: 200},
+			{Kind: cua.ActClick, X: 300, Y: 400},
+			{Kind: cua.ActType, Text: "resumed"},
+		}, false, cua.Hooks{
+			OnPause: func(paused bool, reason string) {
+				events = append(events, paused)
+				reasons = append(reasons, reason)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Act failed: %v", err)
+		}
+		if res.Interrupted || res.Completed != 3 {
+			t.Fatalf("expected auto-resume Completed=3 Interrupted=false, got %+v", res)
+		}
+		if len(events) != 2 || !events[0] || events[1] || reasons[0] != "physical mouse moved" || reasons[1] != "" {
+			t.Fatalf("unexpected OnPause transitions: events=%v reasons=%q", events, reasons)
+		}
+		if len(backend.clicks) != 2 || len(backend.typed) != 1 || backend.typed[0] != "resumed" {
+			t.Fatalf("expected remaining batch executed after auto-resume, clicks=%+v typed=%+v", backend.clicks, backend.typed)
+		}
+	})
+
+	t.Run("sustained_mouse_motion_escalates_soft_pause_to_hard_takeover", func(t *testing.T) {
+		t.Parallel()
+		stopMover := make(chan struct{})
+		defer close(stopMover)
+
+		backend := &fakePlatformBackend{
+			cursorX:  10,
+			cursorY:  20,
+			cursorOK: true,
+		}
+		backend.onClick = func(b *fakePlatformBackend, x, y int, _ mouseButton, _ int) {
+			if x == 100 && y == 200 {
+				b.mu.Lock()
+				b.cursorX = 220
+				b.cursorY = 200
+				b.mu.Unlock()
+				go func() {
+					tk := time.NewTicker(15 * time.Millisecond)
+					defer tk.Stop()
+					pos := 220
+					for {
+						select {
+						case <-stopMover:
+							return
+						case <-tk.C:
+							pos += 20
+							b.mu.Lock()
+							b.cursorX = pos
+							b.mu.Unlock()
+						}
+					}
+				}()
+			}
+		}
+
+		var pausedCount int
+		drv := newDriverWithConfig(backend, Config{
+			SoftPauseQuiet: 80 * time.Millisecond,
+			MaxSoftPause:   140 * time.Millisecond,
+		})
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActClick, X: 100, Y: 200},
+			{Kind: cua.ActClick, X: 300, Y: 400},
+		}, false, cua.Hooks{
+			OnPause: func(paused bool, _ string) {
+				if paused {
+					pausedCount++
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("expected nil err on sustained takeover, got %v", err)
+		}
+		if !res.Interrupted || res.InterruptReason != "physical mouse moved" || res.Completed != 1 {
+			t.Fatalf("expected sustained motion takeover at Completed=1, got %+v", res)
+		}
+		if pausedCount != 1 {
+			t.Fatalf("expected OnPause(true) once before escalation, got %d", pausedCount)
+		}
+	})
+
+	t.Run("physical_mouse_button_click_triggers_instant_hard_takeover", func(t *testing.T) {
+		t.Parallel()
+		backend := &fakePlatformBackend{
+			cursorX:  100,
+			cursorY:  200,
+			cursorOK: true,
+			onClick: func(b *fakePlatformBackend, _, _ int, _ mouseButton, _ int) {
+				b.mu.Lock()
+				b.buttonPressed = true
+				b.mu.Unlock()
+			},
+		}
+		var pauseCalled bool
+		drv := newDriverWithConfig(backend, Config{
+			SoftPauseQuiet: 2 * time.Second,
+			MaxSoftPause:   5 * time.Second,
+		})
+		start := time.Now()
+		res, err := drv.Act(context.Background(), "", []cua.Action{
+			{Kind: cua.ActClick, X: 100, Y: 200},
+			{Kind: cua.ActClick, X: 300, Y: 400},
+		}, false, cua.Hooks{
+			OnPause: func(bool, string) { pauseCalled = true },
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected nil err on click takeover, got %v", err)
+		}
+		if !res.Interrupted || res.InterruptReason != "physical mouse clicked" || res.Completed != 1 {
+			t.Fatalf("expected instant click takeover, got %+v", res)
+		}
+		if pauseCalled || elapsed >= 250*time.Millisecond {
+			t.Fatalf("expected immediate click abort without soft pause (pauseCalled=%v elapsed=%v)", pauseCalled, elapsed)
+		}
+	})
 }
 
 func TestActHooksOnStepAndShouldInterrupt(t *testing.T) {
@@ -724,7 +910,7 @@ func TestCursorDriftGuardMethodsAndConcurrency(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return cx, cy, ok
-	}, 0) // defaults to DefaultDriftThresholdPx (12)
+	}, 0) // defaults to DefaultDriftThresholdPx (48)
 
 	if reason, stop := guard.ShouldInterrupt(); stop || reason != "" {
 		t.Fatalf("expected no interrupt without baseline, got %q %v", reason, stop)
@@ -736,17 +922,17 @@ func TestCursorDriftGuardMethodsAndConcurrency(t *testing.T) {
 	}
 
 	mu.Lock()
-	cx, cy = 112, 100 // exact threshold (12px) should not interrupt
+	cx, cy = 100+DefaultDriftThresholdPx, 100 // exact threshold (48px) should not interrupt
 	mu.Unlock()
 	if _, stop := guard.ShouldInterrupt(); stop {
 		t.Fatal("expected no interrupt at exact threshold distance")
 	}
 
 	mu.Lock()
-	cx, cy = 113, 100 // 13px > 12px should interrupt
+	cx, cy = 100+DefaultDriftThresholdPx+1, 100 // 49px > 48px should interrupt
 	mu.Unlock()
 	if reason, stop := guard.ShouldInterrupt(); !stop || reason != "physical mouse moved" {
-		t.Fatalf("expected interrupt at 13px, got %q %v", reason, stop)
+		t.Fatalf("expected interrupt beyond threshold, got %q %v", reason, stop)
 	}
 
 	guard.Reset()
@@ -873,13 +1059,13 @@ func TestActWaitFixedDurationAndRealTimeTakeoverInterrupts(t *testing.T) {
 				{Role: "button", Name: "AfterTakeover", Bounds: cua.Rect{X: 10, Y: 10, W: 40, H: 20}},
 			},
 		}
-		drv := newDriver(backend)
+		drv := newDriverWithConfig(backend, Config{SoftPauseDisabled: true})
 
 		go func() {
 			time.Sleep(70 * time.Millisecond)
 			backend.mu.Lock()
-			backend.cursorX = 140
-			backend.cursorY = 140
+			backend.cursorX = 180
+			backend.cursorY = 180
 			backend.mu.Unlock()
 		}()
 
@@ -967,7 +1153,7 @@ func TestActWaitFixedDurationAndRealTimeTakeoverInterrupts(t *testing.T) {
 				b.mu.Unlock()
 			},
 		}
-		drv := newDriver(backend)
+		drv := newDriverWithConfig(backend, Config{SoftPauseDisabled: true})
 
 		res, err := drv.Act(context.Background(), "", []cua.Action{
 			{Kind: cua.ActClick, X: 80, Y: 90},
