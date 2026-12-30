@@ -2739,3 +2739,243 @@ func TestConcurrentBFSPipelinedTraversalDeterminism(t *testing.T) {
 		}
 	}
 }
+
+type hungATSPINode struct {
+	calls   atomic.Int64
+	unblock <-chan struct{}
+}
+
+func (n *hungATSPINode) GetChildren() ([]atspiObjRef, *dbus.Error) {
+	n.calls.Add(1)
+	<-n.unblock
+	return nil, nil
+}
+
+func (n *hungATSPINode) GetState() ([]uint32, *dbus.Error) {
+	n.calls.Add(1)
+	<-n.unblock
+	return nil, nil
+}
+
+func (n *hungATSPINode) GetRoleName() (string, *dbus.Error) {
+	n.calls.Add(1)
+	<-n.unblock
+	return "", nil
+}
+
+func (n *hungATSPINode) Get(_, _ string) (dbus.Variant, *dbus.Error) {
+	n.calls.Add(1)
+	<-n.unblock
+	return dbus.MakeVariant(""), nil
+}
+
+func TestATSPIUnresponsivePeerCircuitBreakerAndGNOMESessionGuard(t *testing.T) {
+	t.Parallel()
+
+	t.Run("gnome_session_enables_IsEnabled_without_ScreenReaderEnabled", func(t *testing.T) {
+		t.Parallel()
+
+		busAddr := startPrivateDBusDaemon(t)
+		srvConn, err := dbus.Connect(busAddr)
+		if err != nil {
+			t.Fatalf("connect srvConn: %v", err)
+		}
+		t.Cleanup(func() { _ = srvConn.Close() })
+
+		for _, name := range []string{"org.a11y.Bus", atspiRegistryDest} {
+			reply, rErr := srvConn.RequestName(name, dbus.NameFlagDoNotQueue)
+			if rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+				t.Fatalf("RequestName(%s) = (%v, %v)", name, reply, rErr)
+			}
+		}
+
+		a11yBus := &statefulA11yBus{addr: busAddr}
+		if err := srvConn.Export(a11yBus, "/org/a11y/bus", "org.a11y.Bus"); err != nil {
+			t.Fatalf("export org.a11y.Bus: %v", err)
+		}
+		if err := srvConn.Export(a11yBus, "/org/a11y/bus", "org.freedesktop.DBus.Properties"); err != nil {
+			t.Fatalf("export Properties: %v", err)
+		}
+
+		rootNode := &dynamicATSPINode{role: "desktop frame", name: "main", ifaces: []string{atspiIfaceAccessible}}
+		if err := srvConn.Export(rootNode, atspiRootPath, atspiIfaceAccessible); err != nil {
+			t.Fatalf("export root: %v", err)
+		}
+		if err := srvConn.Export(rootNode, atspiRootPath, "org.freedesktop.DBus.Properties"); err != nil {
+			t.Fatalf("export root props: %v", err)
+		}
+
+		client := newATSPIClient(func(k string) (string, bool) {
+			switch k {
+			case "DBUS_SESSION_BUS_ADDRESS":
+				return busAddr, true
+			case "XDG_CURRENT_DESKTOP":
+				return "ubuntu:GNOME", true
+			default:
+				return "", false
+			}
+		})
+		t.Cleanup(func() { _ = client.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := client.connection(ctx); err != nil {
+			t.Fatalf("client.connection: %v", err)
+		}
+
+		isEn, srEn := a11yBus.snapshotStatus()
+		if !isEn || srEn {
+			t.Fatalf("expected GNOME session to set IsEnabled=true and ScreenReaderEnabled=false, got (%v, %v)", isEn, srEn)
+		}
+	})
+
+	t.Run("unresponsive_peer_is_bounded_and_circuit_broken_across_windows_and_walk", func(t *testing.T) {
+		t.Parallel()
+
+		busAddr := startPrivateDBusDaemon(t)
+		regConn, err := dbus.Connect(busAddr)
+		if err != nil {
+			t.Fatalf("connect regConn: %v", err)
+		}
+		t.Cleanup(func() { _ = regConn.Close() })
+
+		hungConn, err := dbus.Connect(busAddr)
+		if err != nil {
+			t.Fatalf("connect hungConn: %v", err)
+		}
+		t.Cleanup(func() { _ = hungConn.Close() })
+
+		reply, rErr := regConn.RequestName(atspiRegistryDest, dbus.NameFlagDoNotQueue)
+		if rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("RequestName(%s) = (%v, %v)", atspiRegistryDest, reply, rErr)
+		}
+
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+		hungApp := &hungATSPINode{unblock: unblock}
+		hungPath := dbus.ObjectPath("/org/a11y/atspi/accessible/root")
+		if err := hungConn.Export(hungApp, hungPath, atspiIfaceAccessible); err != nil {
+			t.Fatalf("export hung Accessible: %v", err)
+		}
+		if err := hungConn.Export(hungApp, hungPath, "org.freedesktop.DBus.Properties"); err != nil {
+			t.Fatalf("export hung Properties: %v", err)
+		}
+
+		visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled) | (1 << atspiStateBitActive))
+		regName := regConn.Names()[0]
+		hungName := hungConn.Names()[0]
+
+		btnPath := dbus.ObjectPath("/org/a11y/atspi/accessible/btn")
+		winPath := dbus.ObjectPath("/org/a11y/atspi/accessible/win")
+		appPath := dbus.ObjectPath("/org/a11y/atspi/accessible/app")
+
+		btnNode := &dynamicATSPINode{
+			role:   "push button",
+			name:   "Calculate",
+			ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent},
+			states: []uint32{visWord},
+			bounds: atspiExtents{X: 20, Y: 40, W: 100, H: 32},
+		}
+		winNode := &dynamicATSPINode{
+			role:     "frame",
+			name:     "Calculator",
+			ifaces:   []string{atspiIfaceAccessible, atspiIfaceComponent},
+			states:   []uint32{visWord},
+			bounds:   atspiExtents{X: 10, Y: 10, W: 300, H: 400},
+			children: []atspiObjRef{{Name: regName, Path: btnPath}},
+		}
+		appNode := &dynamicATSPINode{
+			role:     "application",
+			name:     "gnome-calculator",
+			ifaces:   []string{atspiIfaceAccessible, atspiIfaceApplication},
+			states:   []uint32{visWord},
+			children: []atspiObjRef{{Name: regName, Path: winPath}},
+		}
+		rootNode := &dynamicATSPINode{
+			role:   "desktop frame",
+			name:   "main",
+			ifaces: []string{atspiIfaceAccessible},
+			children: []atspiObjRef{
+				{Name: hungName, Path: hungPath},
+				{Name: regName, Path: appPath},
+			},
+		}
+
+		for path, node := range map[dbus.ObjectPath]*dynamicATSPINode{
+			atspiRootPath: rootNode,
+			appPath:       appNode,
+			winPath:       winNode,
+			btnPath:       btnNode,
+		} {
+			if err := regConn.Export(node, path, atspiIfaceAccessible); err != nil {
+				t.Fatalf("export %s: %v", path, err)
+			}
+			if err := regConn.Export(node, path, atspiIfaceComponent); err != nil {
+				t.Fatalf("export comp %s: %v", path, err)
+			}
+			if err := regConn.Export(node, path, "org.freedesktop.DBus.Properties"); err != nil {
+				t.Fatalf("export props %s: %v", path, err)
+			}
+		}
+
+		var nowMu sync.Mutex
+		curNow := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+		client := newATSPIClient(func(k string) (string, bool) {
+			if k == "AT_SPI_BUS_ADDRESS" {
+				return busAddr, true
+			}
+			return "", false
+		})
+		client.callTimeout = 80 * time.Millisecond
+		client.deadPeerTTL = 5 * time.Second
+		client.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		t0 := time.Now()
+		wins, err := client.topLevelWindows(ctx)
+		firstDur := time.Since(t0)
+		if err != nil {
+			t.Fatalf("topLevelWindows: %v", err)
+		}
+		if len(wins) != 1 || wins[0].Title != "Calculator" {
+			t.Fatalf("expected 1 healthy Calculator window despite hung peer, got %+v", wins)
+		}
+		if firstDur > time.Second {
+			t.Fatalf("first topLevelWindows took %v, expected bounded by 80ms callTimeout", firstDur)
+		}
+		if !client.isPeerDead(hungName) {
+			t.Fatalf("expected hung peer %s to be marked unresponsive", hungName)
+		}
+		callsAfterFirst := hungApp.calls.Load()
+		if callsAfterFirst == 0 {
+			t.Fatalf("expected hung peer to have been probed at least once")
+		}
+
+		// Subsequent full walk skips the circuit-broken hung peer immediately with zero new D-Bus calls.
+		elems, err := client.elements(ctx, "", nil)
+		if err != nil {
+			t.Fatalf("elements: %v", err)
+		}
+		if len(elems) < 1 {
+			t.Fatalf("expected healthy elements despite hung peer, got %d", len(elems))
+		}
+		if gotCalls := hungApp.calls.Load(); gotCalls != callsAfterFirst {
+			t.Fatalf("expected 0 new D-Bus calls to circuit-broken peer, got %d -> %d", callsAfterFirst, gotCalls)
+		}
+
+		// Advance past deadPeerTTL -> peer becomes eligible for re-probe if recovered.
+		nowMu.Lock()
+		curNow = curNow.Add(6 * time.Second)
+		nowMu.Unlock()
+		if client.isPeerDead(hungName) {
+			t.Fatalf("expected dead-peer entry to expire after TTL")
+		}
+	})
+}

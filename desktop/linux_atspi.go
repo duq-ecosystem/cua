@@ -52,6 +52,9 @@ const (
 	atspiActivationWarmupTimeout = 800 * time.Millisecond
 	atspiActivationPollStep      = 100 * time.Millisecond
 	atspiActivationQuietWindow   = 50 * time.Millisecond
+
+	atspiPeerCallTimeout = 1200 * time.Millisecond
+	atspiDeadPeerTTL     = 5 * time.Second
 )
 
 type atspiObjRef struct {
@@ -95,12 +98,18 @@ type atspiNodeInfo struct {
 }
 
 type atspiClient struct {
-	env func(string) (string, bool)
-	now func() time.Time
+	env         func(string) (string, bool)
+	now         func() time.Time
+	callTimeout time.Duration
+	deadPeerTTL time.Duration
 
 	mu          sync.Mutex
 	conn        *dbus.Conn
 	activatedAt time.Time
+
+	deadMu    sync.Mutex
+	deadPeers map[string]time.Time
+	aliveAt   map[string]time.Time
 }
 
 func newATSPIClient(env func(string) (string, bool)) *atspiClient {
@@ -108,6 +117,85 @@ func newATSPIClient(env func(string) (string, bool)) *atspiClient {
 		env: env,
 		now: time.Now,
 	}
+}
+
+func (c *atspiClient) effectiveCallTimeout() time.Duration {
+	if c.callTimeout > 0 {
+		return c.callTimeout
+	}
+	return atspiPeerCallTimeout
+}
+
+func (c *atspiClient) effectiveDeadPeerTTL() time.Duration {
+	if c.deadPeerTTL > 0 {
+		return c.deadPeerTTL
+	}
+	return atspiDeadPeerTTL
+}
+
+func (c *atspiClient) peerContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, c.effectiveCallTimeout())
+}
+
+func isUniquePeerBus(busName string) bool {
+	return strings.HasPrefix(busName, ":")
+}
+
+func (c *atspiClient) isPeerDead(busName string) bool {
+	if !isUniquePeerBus(busName) {
+		return false
+	}
+	now := c.currentTime()
+	c.deadMu.Lock()
+	defer c.deadMu.Unlock()
+	if len(c.deadPeers) == 0 {
+		return false
+	}
+	until, ok := c.deadPeers[busName]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(c.deadPeers, busName)
+		return false
+	}
+	return true
+}
+
+func (c *atspiClient) notePeerAlive(busName string) {
+	if !isUniquePeerBus(busName) {
+		return
+	}
+	now := c.currentTime()
+	c.deadMu.Lock()
+	if c.aliveAt == nil {
+		c.aliveAt = make(map[string]time.Time, 16)
+	}
+	c.aliveAt[busName] = now
+	delete(c.deadPeers, busName)
+	c.deadMu.Unlock()
+}
+
+func (c *atspiClient) markPeerDeadIfTimedOut(parent context.Context, busName string, err error) {
+	if !isUniquePeerBus(busName) || err == nil || parent.Err() != nil {
+		return
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	now := c.currentTime()
+	timeout := c.effectiveCallTimeout()
+	until := now.Add(c.effectiveDeadPeerTTL())
+	c.deadMu.Lock()
+	if last, ok := c.aliveAt[busName]; ok && now.Sub(last) < timeout {
+		c.deadMu.Unlock()
+		return
+	}
+	if c.deadPeers == nil {
+		c.deadPeers = make(map[string]time.Time, 4)
+	}
+	c.deadPeers[busName] = until
+	c.deadMu.Unlock()
 }
 
 func (c *atspiClient) currentTime() time.Time {
@@ -164,7 +252,7 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		newlyActivated = enableA11yStatus(ctx, sessionConn)
+		newlyActivated = enableA11yStatus(ctx, sessionConn, c.env)
 		var resolved string
 		callErr := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus").
 			CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).
@@ -178,7 +266,7 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 			return nil, errors.New("cua/desktop: empty AT-SPI2 bus address")
 		}
 	} else if sessionConn, err := connectConfiguredSessionDBus(c.env); err == nil && sessionConn != nil {
-		newlyActivated = enableA11yStatus(ctx, sessionConn)
+		newlyActivated = enableA11yStatus(ctx, sessionConn, c.env)
 		_ = sessionConn.Close()
 	}
 
@@ -193,19 +281,42 @@ func (c *atspiClient) connection(ctx context.Context) (*dbus.Conn, error) {
 	return conn, nil
 }
 
-// enableA11yStatus sets both IsEnabled and ScreenReaderEnabled to true on org.a11y.Status
-// so Chromium, Chrome, and Electron enable full web-contents AT-SPI2 trees. It reports
-// whether ScreenReaderEnabled transitioned from false to true.
-func enableA11yStatus(ctx context.Context, sessionConn *dbus.Conn) bool {
-	busObj := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus")
-	wasScreenReader := false
-	var prev dbus.Variant
-	if err := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.a11y.Status", "ScreenReaderEnabled").Store(&prev); err == nil {
-		wasScreenReader, _ = prev.Value().(bool)
+func isGNOMESession(env func(string) (string, bool)) bool {
+	if env == nil {
+		return false
 	}
-	_ = busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "IsEnabled", dbus.MakeVariant(true)).Err
-	err := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "ScreenReaderEnabled", dbus.MakeVariant(true)).Err
-	return !wasScreenReader && err == nil
+	for _, key := range []string{"XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"} {
+		if v, ok := env(key); ok && strings.Contains(strings.ToLower(v), "gnome") {
+			return true
+		}
+	}
+	if v, ok := env("GNOME_DESKTOP_SESSION_ID"); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	return false
+}
+
+// enableA11yStatus enables IsEnabled on org.a11y.Status, and also sets ScreenReaderEnabled
+// on non-GNOME sessions (where at-spi-bus-launcher does not alias ScreenReaderEnabled to
+// GNOME's org.gnome.desktop.a11y.applications screen-reader-enabled Orca autostart key).
+func enableA11yStatus(ctx context.Context, sessionConn *dbus.Conn, env func(string) (string, bool)) bool {
+	busObj := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus")
+	wasEnabled := false
+	var prevEn dbus.Variant
+	if err := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.a11y.Status", "IsEnabled").Store(&prevEn); err == nil {
+		wasEnabled, _ = prevEn.Value().(bool)
+	}
+	enErr := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "IsEnabled", dbus.MakeVariant(true)).Err
+	if isGNOMESession(env) {
+		return !wasEnabled && enErr == nil
+	}
+	wasScreenReader := false
+	var prevSR dbus.Variant
+	if err := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.a11y.Status", "ScreenReaderEnabled").Store(&prevSR); err == nil {
+		wasScreenReader, _ = prevSR.Value().(bool)
+	}
+	srErr := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "ScreenReaderEnabled", dbus.MakeVariant(true)).Err
+	return (!wasEnabled && enErr == nil) || (!wasScreenReader && srErr == nil)
 }
 
 func connectConfiguredSessionDBus(env func(string) (string, bool)) (*dbus.Conn, error) {
@@ -292,6 +403,7 @@ type atspiPendingBurst2 struct {
 	extCall  *dbus.Call
 	textCall *dbus.Call
 	valCall  *dbus.Call
+	cancel   context.CancelFunc
 }
 
 type atspiWalkResult struct {
@@ -346,7 +458,7 @@ func (c *atspiClient) walkElements(
 	defer stopWake()
 
 	schedule := func(ref atspiObjRef, depth int, skipNode bool) *atspiNodeFuture {
-		if ref.Name == "" || ref.Path == "" || ref.Path == atspiNullPath {
+		if ref.Name == "" || ref.Path == "" || ref.Path == atspiNullPath || c.isPeerDead(ref.Name) {
 			return nil
 		}
 		key := ref.Name + "\x00" + string(ref.Path)
@@ -434,6 +546,14 @@ func (c *atspiClient) walkElements(
 	}
 	wg.Wait()
 
+	defer func() {
+		for _, fut := range memo {
+			if fut.pending != nil && fut.pending.cancel != nil {
+				fut.pending.cancel()
+			}
+		}
+	}()
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -457,6 +577,7 @@ func (c *atspiClient) walkElements(
 		if p := cur.fut.pending; p != nil {
 			var bounds cua.Rect
 			if rawExt, err := storeATSPIExtents(p.extCall); err == nil {
+				c.notePeerAlive(p.ref.Name)
 				bounds = transform.apply(rawExt)
 			}
 
@@ -476,6 +597,10 @@ func (c *atspiClient) walkElements(
 						}
 					}
 				}
+			}
+			if p.cancel != nil {
+				p.cancel()
+				p.cancel = nil
 			}
 
 			elem, keep, _ := pruneATSPINode(atspiNodeInfo{
@@ -520,33 +645,45 @@ func (c *atspiClient) inspectWalkFrame(
 	frame atspiWalkFrame,
 	transform atspiCoordTransform,
 ) atspiWalkResult {
+	if c.isPeerDead(frame.ref.Name) {
+		return atspiWalkResult{}
+	}
 	if frame.skipNode {
 		if frame.depth >= maxATSPIDepth {
 			return atspiWalkResult{}
 		}
-		children, err := getATSPIChildren(ctx, conn, frame.ref)
+		pCtx, cancel := c.peerContext(ctx)
+		defer cancel()
+		children, err := getATSPIChildren(pCtx, conn, frame.ref)
 		if err != nil {
+			c.markPeerDeadIfTimedOut(ctx, frame.ref.Name, err)
 			return atspiWalkResult{}
 		}
 		return atspiWalkResult{children: children}
 	}
 
 	obj := conn.Object(frame.ref.Name, frame.ref.Path)
+	b1Ctx, cancelB1 := c.peerContext(ctx)
+	defer cancelB1()
 
 	// Burst 1: pipeline State, RoleName, Name, and Children in a single D-Bus round-trip.
-	stateCall := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1))
-	roleCall := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetRoleName", 0, make(chan *dbus.Call, 1))
-	nameCall := obj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name")
+	stateCall := obj.GoWithContext(b1Ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1))
+	roleCall := obj.GoWithContext(b1Ctx, atspiIfaceAccessible+".GetRoleName", 0, make(chan *dbus.Call, 1))
+	nameCall := obj.GoWithContext(b1Ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name")
 	var childrenCall *dbus.Call
 	if frame.depth < maxATSPIDepth {
-		childrenCall = obj.GoWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
+		childrenCall = obj.GoWithContext(b1Ctx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
 	}
 
 	<-stateCall.Done
 	var states []uint32
 	if stateCall.Err != nil || stateCall.Store(&states) != nil {
+		if frame.depth <= 1 {
+			c.markPeerDeadIfTimedOut(ctx, frame.ref.Name, stateCall.Err)
+		}
 		return atspiWalkResult{}
 	}
+	c.notePeerAlive(frame.ref.Name)
 	if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
 		return atspiWalkResult{}
 	}
@@ -558,8 +695,9 @@ func (c *atspiClient) inspectWalkFrame(
 		if childrenCall == nil {
 			return nil
 		}
-		children, err := resolveATSPIChildrenCall(ctx, obj, childrenCall)
+		children, err := resolveATSPIChildrenCall(b1Ctx, obj, childrenCall)
 		if err != nil {
+			c.markPeerDeadIfTimedOut(ctx, frame.ref.Name, err)
 			return nil
 		}
 		return children
@@ -571,16 +709,19 @@ func (c *atspiClient) inspectWalkFrame(
 		return atspiWalkResult{children: resolveChildren()}
 	}
 
+	resolvedChildren := resolveChildren()
+
 	// Burst 2: fire Extents and optional Text/Value asynchronously so deeper BFS levels
 	// do not stall waiting on Burst 2 replies; results are collected in deterministic BFS order.
+	b2Ctx, cancelB2 := c.peerContext(ctx)
 	lowerRole := strings.ToLower(strings.TrimSpace(role))
-	extCall := obj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), transform.coordType)
+	extCall := obj.GoWithContext(b2Ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), transform.coordType)
 	var textCall, valCall *dbus.Call
 	if isATSPITextRole(lowerRole) {
-		textCall = obj.GoWithContext(ctx, atspiIfaceText+".GetText", 0, make(chan *dbus.Call, 1), int32(0), int32(512))
+		textCall = obj.GoWithContext(b2Ctx, atspiIfaceText+".GetText", 0, make(chan *dbus.Call, 1), int32(0), int32(512))
 	}
 	if isATSPIValueRole(lowerRole) {
-		valCall = obj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceValue, "CurrentValue")
+		valCall = obj.GoWithContext(b2Ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceValue, "CurrentValue")
 	}
 
 	return atspiWalkResult{
@@ -592,8 +733,9 @@ func (c *atspiClient) inspectWalkFrame(
 			extCall:  extCall,
 			textCall: textCall,
 			valCall:  valCall,
+			cancel:   cancelB2,
 		},
-		children: resolveChildren(),
+		children: resolvedChildren,
 	}
 }
 
@@ -603,14 +745,16 @@ func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
 		return nil, err
 	}
 
-	apps, err := getATSPIChildren(ctx, conn, atspiObjRef{Name: atspiRegistryDest, Path: atspiRootPath})
+	rCtx, cancelReg := c.peerContext(ctx)
+	apps, err := getATSPIChildren(rCtx, conn, atspiObjRef{Name: atspiRegistryDest, Path: atspiRootPath})
+	cancelReg()
 	if err != nil || len(apps) == 0 {
 		return nil, err
 	}
 
 	perApp := make([][]Window, len(apps))
 	if len(apps) == 1 {
-		perApp[0] = inspectATSPIAppWindows(ctx, conn, apps[0])
+		perApp[0] = c.inspectAppWindows(ctx, conn, apps[0])
 	} else {
 		workers := min(len(apps), atspiAppConcurrency)
 		var nextIdx atomic.Int64
@@ -624,7 +768,7 @@ func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
 					if idx >= len(apps) || ctx.Err() != nil {
 						return
 					}
-					perApp[idx] = inspectATSPIAppWindows(ctx, conn, apps[idx])
+					perApp[idx] = c.inspectAppWindows(ctx, conn, apps[idx])
 				}
 			}()
 		}
@@ -642,20 +786,22 @@ func (c *atspiClient) topLevelWindows(ctx context.Context) ([]Window, error) {
 	return wins, nil
 }
 
-func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRef) []Window {
-	if app.Name == "" || app.Path == "" || app.Path == atspiNullPath || ctx.Err() != nil {
+func (c *atspiClient) inspectAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRef) []Window {
+	if app.Name == "" || app.Path == "" || app.Path == atspiNullPath || ctx.Err() != nil || c.isPeerDead(app.Name) {
 		return nil
 	}
 
 	dbusObj := conn.Object("org.freedesktop.DBus", "/org/freedesktop/DBus")
 	appObj := conn.Object(app.Name, app.Path)
+	appCtx, cancelApp := c.peerContext(ctx)
+	defer cancelApp()
 
 	// Pipeline app-level PID, Name, ToolkitName, Version, and Children in 1 round-trip.
-	pidCall := dbusObj.GoWithContext(ctx, "org.freedesktop.DBus.GetConnectionUnixProcessID", 0, make(chan *dbus.Call, 1), app.Name)
-	nameCall := appObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name")
-	tkNameCall := appObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceApplication, "ToolkitName")
-	tkVerCall := appObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceApplication, "Version")
-	childrenCall := appObj.GoWithContext(ctx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
+	pidCall := dbusObj.GoWithContext(appCtx, "org.freedesktop.DBus.GetConnectionUnixProcessID", 0, make(chan *dbus.Call, 1), app.Name)
+	nameCall := appObj.GoWithContext(appCtx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name")
+	tkNameCall := appObj.GoWithContext(appCtx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceApplication, "ToolkitName")
+	tkVerCall := appObj.GoWithContext(appCtx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceApplication, "Version")
+	childrenCall := appObj.GoWithContext(appCtx, atspiIfaceAccessible+".GetChildren", 0, make(chan *dbus.Call, 1))
 
 	var appPID int
 	<-pidCall.Done
@@ -667,12 +813,21 @@ func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRe
 	}
 
 	appName := strings.TrimSpace(storeCallVariantString(nameCall))
+	if nameCall.Err != nil {
+		c.markPeerDeadIfTimedOut(ctx, app.Name, nameCall.Err)
+	} else {
+		c.notePeerAlive(app.Name)
+	}
 	toolkitName := strings.TrimSpace(storeCallVariantString(tkNameCall))
 	toolkitVer := strings.TrimSpace(storeCallVariantString(tkVerCall))
 	isGTK4 := isGTK4Toolkit(toolkitName, toolkitVer)
 
-	children, err := resolveATSPIChildrenCall(ctx, appObj, childrenCall)
-	if err != nil || len(children) == 0 {
+	children, err := resolveATSPIChildrenCall(appCtx, appObj, childrenCall)
+	if err != nil {
+		c.markPeerDeadIfTimedOut(ctx, app.Name, err)
+		return nil
+	}
+	if len(children) == 0 {
 		return nil
 	}
 
@@ -685,22 +840,25 @@ func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRe
 		ext1Call  *dbus.Call
 	}
 
+	winCtx, cancelWins := c.peerContext(ctx)
+	defer cancelWins()
+
 	// Pipeline all top-level window child queries for this app at once.
 	queries := make([]childQueries, 0, len(children))
 	for _, child := range children {
-		if child.Name == "" || child.Path == "" || child.Path == atspiNullPath {
+		if child.Name == "" || child.Path == "" || child.Path == atspiNullPath || c.isPeerDead(child.Name) {
 			continue
 		}
 		cObj := conn.Object(child.Name, child.Path)
 		q := childQueries{
 			ref:       child,
-			roleCall:  cObj.GoWithContext(ctx, atspiIfaceAccessible+".GetRoleName", 0, make(chan *dbus.Call, 1)),
-			titleCall: cObj.GoWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name"),
-			stateCall: cObj.GoWithContext(ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1)),
-			ext0Call:  cObj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordScreen),
+			roleCall:  cObj.GoWithContext(winCtx, atspiIfaceAccessible+".GetRoleName", 0, make(chan *dbus.Call, 1)),
+			titleCall: cObj.GoWithContext(winCtx, "org.freedesktop.DBus.Properties.Get", 0, make(chan *dbus.Call, 1), atspiIfaceAccessible, "Name"),
+			stateCall: cObj.GoWithContext(winCtx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1)),
+			ext0Call:  cObj.GoWithContext(winCtx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordScreen),
 		}
 		if isGTK4 {
-			q.ext1Call = cObj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordWindow)
+			q.ext1Call = cObj.GoWithContext(winCtx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordWindow)
 		}
 		queries = append(queries, q)
 	}
@@ -713,12 +871,16 @@ func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRe
 		role := strings.ToLower(strings.TrimSpace(storeCallString(q.roleCall)))
 		title := strings.TrimSpace(storeCallVariantString(q.titleCall))
 		if !isATSPITopLevelWindowRole(role, title) {
+			if q.roleCall != nil && q.roleCall.Err != nil {
+				c.markPeerDeadIfTimedOut(ctx, q.ref.Name, q.roleCall.Err)
+			}
 			continue
 		}
 
 		<-q.stateCall.Done
 		var states []uint32
 		if q.stateCall.Err != nil || q.stateCall.Store(&states) != nil {
+			c.markPeerDeadIfTimedOut(ctx, q.ref.Name, q.stateCall.Err)
 			continue
 		}
 		if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
@@ -738,6 +900,7 @@ func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRe
 			}
 		} else {
 			if err0 != nil {
+				c.markPeerDeadIfTimedOut(ctx, q.ref.Name, err0)
 				continue
 			}
 			bounds = e0
@@ -745,7 +908,7 @@ func inspectATSPIAppWindows(ctx context.Context, conn *dbus.Conn, app atspiObjRe
 				winRel = true
 				if bounds.W <= 0 || bounds.H <= 0 {
 					cObj := conn.Object(q.ref.Name, q.ref.Path)
-					ext1Call := cObj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordWindow)
+					ext1Call := cObj.GoWithContext(winCtx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), atspiCoordWindow)
 					if e1, err1 := storeATSPIExtents(ext1Call); err1 == nil && e1.W > 0 && e1.H > 0 {
 						bounds = e1
 					}
@@ -830,10 +993,13 @@ func (c *atspiClient) focusWindow(ctx context.Context, id string) error {
 		}
 	}
 
+	pCtx, cancel := c.peerContext(ctx)
+	defer cancel()
 	var grabbed bool
 	if err := conn.Object(busName, objPath).
-		CallWithContext(ctx, atspiIfaceComponent+".GrabFocus", 0).
+		CallWithContext(pCtx, atspiIfaceComponent+".GrabFocus", 0).
 		Store(&grabbed); err != nil {
+		c.markPeerDeadIfTimedOut(ctx, busName, err)
 		var dbusErr dbus.Error
 		if errors.As(err, &dbusErr) && (strings.Contains(dbusErr.Name, "NotSupported") || strings.Contains(dbusErr.Name, "UnmappedGError")) {
 			return fmt.Errorf("cua/desktop: AT-SPI2 GrabFocus not supported for window %q: %w", id, err)
@@ -984,17 +1150,23 @@ func (c *atspiClient) verifyNode(
 	objPath dbus.ObjectPath,
 	transform atspiCoordTransform,
 ) (cua.Rect, bool) {
+	if c.isPeerDead(busName) {
+		return cua.Rect{}, false
+	}
 	conn, err := c.connection(ctx)
 	if err != nil {
 		return cua.Rect{}, false
 	}
+	pCtx, cancel := c.peerContext(ctx)
+	defer cancel()
 	obj := conn.Object(busName, objPath)
-	stateCall := obj.GoWithContext(ctx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1))
-	extCall := obj.GoWithContext(ctx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), transform.coordType)
+	stateCall := obj.GoWithContext(pCtx, atspiIfaceAccessible+".GetState", 0, make(chan *dbus.Call, 1))
+	extCall := obj.GoWithContext(pCtx, atspiIfaceComponent+".GetExtents", 0, make(chan *dbus.Call, 1), transform.coordType)
 
 	<-stateCall.Done
 	var states []uint32
 	if stateCall.Err != nil || stateCall.Store(&states) != nil {
+		c.markPeerDeadIfTimedOut(ctx, busName, stateCall.Err)
 		return cua.Rect{}, false
 	}
 	if !hasATSPIState(states, atspiStateBitVisible) || !hasATSPIState(states, atspiStateBitShowing) {
@@ -1003,6 +1175,7 @@ func (c *atspiClient) verifyNode(
 
 	bounds, err := storeATSPIExtents(extCall)
 	if err != nil || bounds.W <= 0 || bounds.H <= 0 {
+		c.markPeerDeadIfTimedOut(ctx, busName, err)
 		return cua.Rect{}, false
 	}
 	return transform.apply(bounds), true
@@ -1034,6 +1207,8 @@ func resolveATSPIChildrenCall(ctx context.Context, obj dbus.BusObject, call *dbu
 					return valid, nil
 				}
 			}
+		} else if errors.Is(call.Err, context.DeadlineExceeded) || errors.Is(call.Err, context.Canceled) {
+			return nil, call.Err
 		}
 	}
 	return getATSPIChildrenFallback(ctx, obj)
