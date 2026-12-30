@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	cdpbrowser "github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
@@ -181,16 +185,20 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 		allocCtx, allocCancel = remote.NewAllocator(baseCtx, wsURL)
 		browserCtx, browserCancel = chromedp.NewContext(allocCtx, chromedp.WithDetachOnCancel())
 	} else {
-		execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+7)
+		execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+9)
 		execOpts = append(execOpts, chromedp.DefaultExecAllocatorOptions[:]...)
 		if !cfg.Headless {
 			execOpts = append(execOpts, chromedp.VisibleWindow)
 		}
+		if shouldDisableChromiumSandbox(cfg.Headless, os.Geteuid()) {
+			execOpts = append(execOpts, chromedp.NoSandbox)
+		}
 		execOpts = append(execOpts,
-			chromedp.NoSandbox,
 			chromedp.DisableGPU,
 			chromedp.Flag("disable-dev-shm-usage", true),
 			chromedp.Flag("force-renderer-accessibility", true),
+			chromedp.Flag("hide-crash-restore-bubble", true),
+			chromedp.Flag("disable-session-crashed-bubble", true),
 			chromedp.WindowSize(defaultViewportW, defaultViewportH),
 		)
 		if cfg.BinaryPath != "" {
@@ -274,6 +282,24 @@ func waitFirstPageTarget(browserCtx context.Context) (string, error) {
 	}
 }
 
+func shouldDisableChromiumSandbox(headless bool, euid int) bool {
+	return headless || euid == 0
+}
+
+func gracefulCloseManagedBrowser(browserCtx context.Context, attach bool) {
+	if attach || browserCtx == nil || browserCtx.Err() != nil {
+		return
+	}
+	graceCtx, graceCancel := context.WithTimeout(browserCtx, 400*time.Millisecond)
+	defer graceCancel()
+	if _, err := chromedp.CallBrowser(graceCtx, cdpbrowser.Close, cdp.Empty{}); err == nil {
+		select {
+		case <-browserCtx.Done():
+		case <-graceCtx.Done():
+		}
+	}
+}
+
 func (e *Engine) stopSessionIfCurrent(browserCtx context.Context) {
 	e.mu.Lock()
 	if e.closed || !e.started || e.browserCtx != browserCtx {
@@ -284,6 +310,7 @@ func (e *Engine) stopSessionIfCurrent(browserCtx context.Context) {
 		e.mu.Unlock()
 		return
 	}
+	attach := e.isAttachMode()
 	tabs := make([]*tabSession, 0, len(e.tabs))
 	for _, ts := range e.tabs {
 		tabs = append(tabs, ts)
@@ -305,6 +332,7 @@ func (e *Engine) stopSessionIfCurrent(browserCtx context.Context) {
 			ts.cancel()
 		}
 	}
+	gracefulCloseManagedBrowser(browserCtx, attach)
 	if browserCancel != nil {
 		browserCancel()
 	}
@@ -321,6 +349,7 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closed = true
+	attach := e.isAttachMode()
 	tabs := make([]*tabSession, 0, len(e.tabs))
 	for _, ts := range e.tabs {
 		tabs = append(tabs, ts)
@@ -328,6 +357,7 @@ func (e *Engine) Close() error {
 	clear(e.tabs)
 	e.activeTabID = ""
 	e.bootstrapTargetID = ""
+	browserCtx := e.browserCtx
 	browserCancel := e.browserCancel
 	allocCancel := e.allocCancel
 	baseCancel := e.baseCancel
@@ -338,6 +368,7 @@ func (e *Engine) Close() error {
 			ts.cancel()
 		}
 	}
+	gracefulCloseManagedBrowser(browserCtx, attach)
 	if browserCancel != nil {
 		browserCancel()
 	}

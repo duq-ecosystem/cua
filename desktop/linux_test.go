@@ -1929,3 +1929,38 @@ func TestX11WireProtocolFocusSyncEWMHAndUnicodeEmojiTyping(t *testing.T) {
 	}
 	srv.mu.Unlock()
 }
+
+func TestZOrderOcclusionGeometryHelpers(t *testing.T) {
+	t.Parallel()
+
+	top := cua.Rect{X: 66, Y: 32, W: 1854, H: 1048}
+	floating := cua.Rect{X: 100, Y: 100, W: 600, H: 400}
+
+	if !rectContainedInAny(top, []cua.Rect{top}) {
+		t.Fatal("expected identical maximized bounds to be contained")
+	}
+	if !rectContainedInAny(floating, []cua.Rect{top}) {
+		t.Fatal("expected smaller window inside maximized bounds to be contained")
+	}
+	if rectContainedInAny(top, []cua.Rect{floating}) {
+		t.Fatal("expected larger background window not to be fully contained in floating window")
+	}
+
+	elems := []rawElement{
+		{Name: "CoveredBtn", Bounds: cua.Rect{X: 150, Y: 150, W: 80, H: 30}},
+		{Name: "UncoveredStripBtn", Bounds: cua.Rect{X: 900, Y: 150, W: 80, H: 30}},
+		{Name: "TopPanelClock", Bounds: cua.Rect{X: 935, Y: 0, W: 116, H: 32}},
+	}
+	kept := appendUnoccludedElements(nil, elems, []cua.Rect{floating})
+	if len(kept) != 2 || kept[0].Name != "UncoveredStripBtn" || kept[1].Name != "TopPanelClock" {
+		t.Fatalf("appendUnoccludedElements = %+v, want [UncoveredStripBtn, TopPanelClock]", kept)
+	}
+
+	cands := []Window{
+		{ID: "atspi::1.17:/org/a11y/atspi/accessible/1", Title: "Desktop Icons 1", App: "gjs", Bounds: cua.Rect{X: 0, Y: 0, W: 1920, H: 1080}},
+		{ID: "atspi::1.15:/org/a11y/atspi/accessible/1", Title: "Claude", App: "claude-desktop", Bounds: cua.Rect{X: 50, Y: 22, W: 959, H: 1090}},
+	}
+	if id, ok := matchExcludedATSPIWindow(Window{Title: "Claude", App: "Claude"}, cands); !ok || id != "atspi::1.15:/org/a11y/atspi/accessible/1" {
+		t.Fatalf("matchExcludedATSPIWindow(unmapped by title) = (%q, %v)", id, ok)
+	}
+}

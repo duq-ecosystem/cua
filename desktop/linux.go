@@ -143,12 +143,29 @@ func (b *linuxBackend) FocusWindow(ctx context.Context, id string) error {
 	return b.display.FocusWindow(ctx, id)
 }
 
+type linuxLayeredDisplay interface {
+	WindowLayers(ctx context.Context) (visibleTopToBottom, excluded []Window, err error)
+}
+
 func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElement, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if b.atspi == nil {
 		return nil, nil
+	}
+
+	if windowID == "" {
+		if ld, ok := b.display.(linuxLayeredDisplay); ok {
+			if elems, handled, err := b.unoccludedElements(ctx, ld); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				return nil, nil
+			} else if handled {
+				return elems, nil
+			}
+		}
 	}
 
 	var targetBounds *cua.Rect
@@ -191,6 +208,140 @@ func (b *linuxBackend) Elements(ctx context.Context, windowID string) ([]rawElem
 		return nil, nil
 	}
 	return elems, nil
+}
+
+func (b *linuxBackend) unoccludedElements(ctx context.Context, ld linuxLayeredDisplay) ([]rawElement, bool, error) {
+	visible, excluded, err := ld.WindowLayers(ctx)
+	if err != nil || (len(visible) == 0 && len(excluded) == 0) {
+		return nil, false, nil
+	}
+	atspiWins, err := b.atspi.topLevelWindows(ctx)
+	if err != nil || len(atspiWins) == 0 {
+		return nil, false, nil
+	}
+
+	knownX11Bus := make(map[string]bool, len(visible)+len(excluded))
+	excludedATSPI := make(map[string]bool, len(excluded))
+	for _, ex := range excluded {
+		if matchedID, ok := matchExcludedATSPIWindow(ex, atspiWins); ok {
+			excludedATSPI[matchedID] = true
+			if bus, _, pok := parseATSPIWindowID(matchedID); pok {
+				knownX11Bus[bus] = true
+			}
+		}
+	}
+
+	handledATSPI := make(map[string]bool, len(visible))
+	occluders := make([]cua.Rect, 0, len(visible))
+	var out []rawElement
+
+	for _, w := range visible {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		matchedID, ok := matchATSPIWindow(w, atspiWins)
+		if ok {
+			handledATSPI[matchedID] = true
+			if bus, _, pok := parseATSPIWindowID(matchedID); pok {
+				knownX11Bus[bus] = true
+			}
+			if !rectContainedInAny(w.Bounds, occluders) {
+				wBounds := w.Bounds
+				wElems, wErr := b.atspi.elements(ctx, matchedID, &wBounds)
+				if wErr != nil && ctx.Err() != nil {
+					return nil, true, ctx.Err()
+				}
+				out = appendUnoccludedElements(out, wElems, occluders)
+			}
+		}
+		if w.Bounds.W > 0 && w.Bounds.H > 0 {
+			occluders = append(occluders, w.Bounds)
+		}
+	}
+
+	if len(visible) > 0 && len(handledATSPI) == 0 {
+		return nil, false, nil
+	}
+
+	for _, aw := range atspiWins {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		if handledATSPI[aw.ID] || excludedATSPI[aw.ID] {
+			continue
+		}
+		if bus, _, pok := parseATSPIWindowID(aw.ID); pok && knownX11Bus[bus] {
+			continue
+		}
+		sElems, sErr := b.atspi.elements(ctx, aw.ID, nil)
+		if sErr != nil && ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		out = appendUnoccludedElements(out, sElems, occluders)
+	}
+
+	return out, true, nil
+}
+
+func matchExcludedATSPIWindow(ex Window, candidates []Window) (string, bool) {
+	if ex.Bounds.W > 0 && ex.Bounds.H > 0 {
+		if id, ok := matchATSPIWindow(ex, candidates); ok {
+			return id, true
+		}
+	}
+	exTitle := strings.TrimSpace(ex.Title)
+	if exTitle == "" {
+		return "", false
+	}
+	for _, cand := range candidates {
+		if cand.ID == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(cand.Title), exTitle) {
+			return cand.ID, true
+		}
+	}
+	return "", false
+}
+
+func appendUnoccludedElements(dst, src []rawElement, occluders []cua.Rect) []rawElement {
+	for _, el := range src {
+		cx := el.Bounds.X + el.Bounds.W/2
+		cy := el.Bounds.Y + el.Bounds.H/2
+		if !pointInAnyRect(cx, cy, occluders) {
+			dst = append(dst, el)
+		}
+	}
+	return dst
+}
+
+func rectContainedInAny(r cua.Rect, containers []cua.Rect) bool {
+	if r.W <= 0 || r.H <= 0 {
+		return false
+	}
+	rRight := r.X + r.W
+	rBottom := r.Y + r.H
+	for _, c := range containers {
+		if c.W <= 0 || c.H <= 0 {
+			continue
+		}
+		if r.X >= c.X && r.Y >= c.Y && rRight <= c.X+c.W && rBottom <= c.Y+c.H {
+			return true
+		}
+	}
+	return false
+}
+
+func pointInAnyRect(x, y int, rects []cua.Rect) bool {
+	for _, r := range rects {
+		if r.W <= 0 || r.H <= 0 {
+			continue
+		}
+		if x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *linuxBackend) CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (image.Image, int, int, error) {

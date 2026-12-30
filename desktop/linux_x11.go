@@ -107,6 +107,7 @@ type linuxX11Backend struct {
 	screen *xproto.ScreenInfo
 
 	atomNetClientList            xproto.Atom
+	atomNetClientListStacking    xproto.Atom
 	atomNetActiveWindow          xproto.Atom
 	atomNetWMName                xproto.Atom
 	atomUTF8String               xproto.Atom
@@ -174,6 +175,7 @@ func initX11BackendConn(conn *xgb.Conn) (*linuxX11Backend, error) {
 		dst  *xproto.Atom
 	}{
 		{"_NET_CLIENT_LIST", &b.atomNetClientList},
+		{"_NET_CLIENT_LIST_STACKING", &b.atomNetClientListStacking},
 		{"_NET_ACTIVE_WINDOW", &b.atomNetActiveWindow},
 		{"_NET_WM_NAME", &b.atomNetWMName},
 		{"UTF8_STRING", &b.atomUTF8String},
@@ -336,6 +338,113 @@ func (b *linuxX11Backend) Windows(ctx context.Context) ([]Window, error) {
 		})
 	}
 	return wins, nil
+}
+
+// WindowLayers partitions X11 top-level client windows into visible application windows
+// ordered top-to-bottom in Z-order and excluded windows (desktops, utilities, hidden/unmapped).
+func (b *linuxX11Backend) WindowLayers(ctx context.Context) (visibleTopToBottom, excluded []Window, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	activeWin := b.activeWindow()
+	focusedSet := b.windowAncestors(activeWin)
+	stackIDs, hasExplicitStack, err := b.clientListStacking()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	filter := b.ewmhAtoms()
+	seen := make(map[xproto.Window]bool, len(stackIDs))
+	for i := len(stackIDs) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		win := stackIDs[i]
+		seen[win] = true
+		w, included, valid := b.classifyLayerWindow(win, activeWin, focusedSet, filter)
+		if !valid {
+			continue
+		}
+		if included {
+			visibleTopToBottom = append(visibleTopToBottom, w)
+		} else {
+			excluded = append(excluded, w)
+		}
+	}
+
+	if allIDs, cErr := b.clientList(); cErr == nil {
+		for _, win := range allIDs {
+			if seen[win] {
+				continue
+			}
+			w, included, valid := b.classifyLayerWindow(win, activeWin, focusedSet, filter)
+			if valid && !included {
+				excluded = append(excluded, w)
+			}
+		}
+	}
+
+	if !hasExplicitStack && len(visibleTopToBottom) > 1 {
+		for i, w := range visibleTopToBottom {
+			if w.Focused && i > 0 {
+				copy(visibleTopToBottom[1:i+1], visibleTopToBottom[:i])
+				visibleTopToBottom[0] = w
+				break
+			}
+		}
+	}
+	return visibleTopToBottom, excluded, nil
+}
+
+func (b *linuxX11Backend) classifyLayerWindow(
+	win, activeWin xproto.Window,
+	focusedSet map[xproto.Window]bool,
+	filter ewmhFilterAtoms,
+) (w Window, included, valid bool) {
+	attrs, err := xproto.GetWindowAttributes(b.conn, win).Reply()
+	if err != nil {
+		return Window{}, false, false
+	}
+	isFocused := win == activeWin || focusedSet[win]
+	winTypes := b.getAtomList(win, b.atomNetWMWindowType)
+	winStates := b.getAtomList(win, b.atomNetWMState)
+	bounds, hasBounds := b.windowBounds(win)
+	title := b.windowTitle(win)
+	app := b.windowClass(win)
+	w = Window{
+		ID:      fmt.Sprintf("0x%x", uint32(win)),
+		Title:   title,
+		App:     app,
+		Focused: isFocused,
+		Bounds:  bounds,
+	}
+	if filter.shouldIncludeWindow(attrs.MapState, attrs.Class, winTypes, winStates, isFocused) && hasBounds && bounds.W > 0 && bounds.H > 0 {
+		return w, true, true
+	}
+	if title != "" || app != "" || (hasBounds && bounds.W > 0 && bounds.H > 0) {
+		return w, false, true
+	}
+	return Window{}, false, false
+}
+
+func (b *linuxX11Backend) clientListStacking() ([]xproto.Window, bool, error) {
+	if b.atomNetClientListStacking != 0 {
+		if data, ok := b.getProperty(b.screen.Root, b.atomNetClientListStacking, xproto.AtomWindow); ok && len(data) >= 4 {
+			wins := make([]xproto.Window, 0, len(data)/4)
+			for i := 0; i+4 <= len(data); i += 4 {
+				w := xproto.Window(binary.LittleEndian.Uint32(data[i : i+4]))
+				if w != 0 {
+					wins = append(wins, w)
+				}
+			}
+			if len(wins) > 0 {
+				return wins, true, nil
+			}
+		}
+	}
+	wins, err := b.clientList()
+	return wins, false, err
 }
 
 func (b *linuxX11Backend) netActiveWindow() xproto.Window {

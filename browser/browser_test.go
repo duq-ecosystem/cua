@@ -1016,4 +1016,11 @@ func TestManagedTabsDoesNotAutoLaunchBeforeOpenOrAfterLastClose(t *testing.T) {
 	if startedAfterClose {
 		t.Fatal("Tabs() after closing last tab must not respawn managed Chromium")
 	}
+
+	if shouldDisableChromiumSandbox(false, 1000) {
+		t.Fatal("expected visible desktop session for non-root user to keep Chromium OS sandbox enabled")
+	}
+	if !shouldDisableChromiumSandbox(true, 1000) || !shouldDisableChromiumSandbox(false, 0) {
+		t.Fatal("expected headless or root (euid=0) sessions to pass --no-sandbox")
+	}
 }

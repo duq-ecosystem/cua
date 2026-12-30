@@ -22,7 +22,7 @@ const (
 	DefaultServerName = "cua-mcp"
 
 	// DefaultServerVersion is the implementation version advertised by NewServer when Config.Version is empty.
-	DefaultServerVersion = "0.2.1"
+	DefaultServerVersion = "0.2.2"
 )
 
 // Tab describes a single open browser tab returned by a [BrowserBackend].
