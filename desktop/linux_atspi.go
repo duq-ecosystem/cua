@@ -717,15 +717,12 @@ func parseATSPIWindowID(id string) (busName string, objPath dbus.ObjectPath, ok 
 		return "", "", false
 	}
 	rest := strings.TrimPrefix(id, "atspi:")
-	idx := strings.IndexByte(rest, ':')
+	idx := strings.Index(rest, ":/")
 	if idx <= 0 || idx+1 >= len(rest) {
 		return "", "", false
 	}
 	busName = rest[:idx]
 	pathStr := rest[idx+1:]
-	if !strings.HasPrefix(pathStr, "/") {
-		return "", "", false
-	}
 	return busName, dbus.ObjectPath(pathStr), true
 }
 

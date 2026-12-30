@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"image"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,9 @@ func openPlatformBackend(stateDir string, env func(string) (string, bool)) (plat
 	waylandDisplay = strings.TrimSpace(waylandDisplay)
 	x11Display, _ := env("DISPLAY")
 	x11Display = strings.TrimSpace(x11Display)
+	if waylandDisplay == "" && x11Display == "" {
+		waylandDisplay = discoverWaylandSocket(env)
+	}
 
 	if waylandDisplay == "" && x11Display == "" {
 		return nil, ErrNoDisplay
@@ -92,6 +96,29 @@ func openPlatformBackend(stateDir string, env func(string) (string, bool)) (plat
 		display: display,
 		atspi:   atspi,
 	}, nil
+}
+
+func discoverWaylandSocket(env func(string) (string, bool)) string {
+	runtimeDir, _ := env("XDG_RUNTIME_DIR")
+	runtimeDir = strings.TrimSpace(runtimeDir)
+	if runtimeDir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(runtimeDir)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "wayland-") || strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		info, sErr := entry.Info()
+		if sErr == nil && info.Mode()&os.ModeSocket != 0 {
+			return name
+		}
+	}
+	return ""
 }
 
 func (b *linuxBackend) Windows(ctx context.Context) ([]Window, error) {

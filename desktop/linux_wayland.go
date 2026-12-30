@@ -28,6 +28,7 @@ const (
 	portalIfaceRequest   = "org.freedesktop.portal.Request"
 	portalIfaceSession   = "org.freedesktop.portal.Session"
 	portalIfaceScreen    = "org.freedesktop.portal.Screenshot"
+	portalIfaceCast      = "org.freedesktop.portal.ScreenCast"
 	portalIfaceRemote    = "org.freedesktop.portal.RemoteDesktop"
 	restoreTokenFilename = "wayland_restore_token"
 )
@@ -179,28 +180,22 @@ func (b *linuxWaylandBackend) CaptureImage(ctx context.Context, crop *cua.Rect, 
 }
 
 func (b *linuxWaylandBackend) MoveMouse(ctx context.Context, x, y int) error {
-	sess, streamID, err := b.ensureSession(ctx)
-	if err != nil {
-		return err
-	}
-	return b.conn.Object(portalDest, portalPath).
-		CallWithContext(
-			ctx,
-			portalIfaceRemote+".NotifyPointerMotionAbsolute",
-			0,
-			sess,
-			map[string]dbus.Variant{},
-			streamID,
-			float64(x),
-			float64(y),
-		).Err
+	return b.withSession(ctx, func(sess dbus.ObjectPath, streamID uint32) error {
+		return b.conn.Object(portalDest, portalPath).
+			CallWithContext(
+				ctx,
+				portalIfaceRemote+".NotifyPointerMotionAbsolute",
+				0,
+				sess,
+				map[string]dbus.Variant{},
+				streamID,
+				float64(x),
+				float64(y),
+			).Err
+	})
 }
 
 func (b *linuxWaylandBackend) ClickMouse(ctx context.Context, x, y int, button mouseButton, count int) error {
-	sess, streamID, err := b.ensureSession(ctx)
-	if err != nil {
-		return err
-	}
 	btnCode, err := linuxEvdevButton(button)
 	if err != nil {
 		return err
@@ -208,107 +203,8 @@ func (b *linuxWaylandBackend) ClickMouse(ctx context.Context, x, y int, button m
 	if count <= 0 {
 		count = 1
 	}
-
-	obj := b.conn.Object(portalDest, portalPath)
-	if err := obj.CallWithContext(
-		ctx,
-		portalIfaceRemote+".NotifyPointerMotionAbsolute",
-		0,
-		sess,
-		map[string]dbus.Variant{},
-		streamID,
-		float64(x),
-		float64(y),
-	).Err; err != nil {
-		return err
-	}
-
-	for range count {
-		if err := obj.CallWithContext(
-			ctx,
-			portalIfaceRemote+".NotifyPointerButton",
-			0,
-			sess,
-			map[string]dbus.Variant{},
-			btnCode,
-			uint32(1),
-		).Err; err != nil {
-			return err
-		}
-		if err := obj.CallWithContext(
-			ctx,
-			portalIfaceRemote+".NotifyPointerButton",
-			0,
-			sess,
-			map[string]dbus.Variant{},
-			btnCode,
-			uint32(0),
-		).Err; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (b *linuxWaylandBackend) DragMouse(ctx context.Context, fromX, fromY, toX, toY int) error {
-	sess, streamID, err := b.ensureSession(ctx)
-	if err != nil {
-		return err
-	}
-	obj := b.conn.Object(portalDest, portalPath)
-	if err := obj.CallWithContext(
-		ctx,
-		portalIfaceRemote+".NotifyPointerMotionAbsolute",
-		0,
-		sess,
-		map[string]dbus.Variant{},
-		streamID,
-		float64(fromX),
-		float64(fromY),
-	).Err; err != nil {
-		return err
-	}
-	if err := obj.CallWithContext(
-		ctx,
-		portalIfaceRemote+".NotifyPointerButton",
-		0,
-		sess,
-		map[string]dbus.Variant{},
-		int32(0x110),
-		uint32(1),
-	).Err; err != nil {
-		return err
-	}
-	if err := obj.CallWithContext(
-		ctx,
-		portalIfaceRemote+".NotifyPointerMotionAbsolute",
-		0,
-		sess,
-		map[string]dbus.Variant{},
-		streamID,
-		float64(toX),
-		float64(toY),
-	).Err; err != nil {
-		return err
-	}
-	return obj.CallWithContext(
-		ctx,
-		portalIfaceRemote+".NotifyPointerButton",
-		0,
-		sess,
-		map[string]dbus.Variant{},
-		int32(0x110),
-		uint32(0),
-	).Err
-}
-
-func (b *linuxWaylandBackend) ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error {
-	sess, streamID, err := b.ensureSession(ctx)
-	if err != nil {
-		return err
-	}
-	obj := b.conn.Object(portalDest, portalPath)
-	if move {
+	return b.withSession(ctx, func(sess dbus.ObjectPath, streamID uint32) error {
+		obj := b.conn.Object(portalDest, portalPath)
 		if err := obj.CallWithContext(
 			ctx,
 			portalIfaceRemote+".NotifyPointerMotionAbsolute",
@@ -321,54 +217,148 @@ func (b *linuxWaylandBackend) ScrollMouse(ctx context.Context, x, y int, move bo
 		).Err; err != nil {
 			return err
 		}
-	}
-	if steps := signedScrollSteps(deltaY); steps != 0 {
+		for range count {
+			if err := obj.CallWithContext(
+				ctx,
+				portalIfaceRemote+".NotifyPointerButton",
+				0,
+				sess,
+				map[string]dbus.Variant{},
+				btnCode,
+				uint32(1),
+			).Err; err != nil {
+				return err
+			}
+			if err := obj.CallWithContext(
+				ctx,
+				portalIfaceRemote+".NotifyPointerButton",
+				0,
+				sess,
+				map[string]dbus.Variant{},
+				btnCode,
+				uint32(0),
+			).Err; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (b *linuxWaylandBackend) DragMouse(ctx context.Context, fromX, fromY, toX, toY int) error {
+	return b.withSession(ctx, func(sess dbus.ObjectPath, streamID uint32) error {
+		obj := b.conn.Object(portalDest, portalPath)
 		if err := obj.CallWithContext(
 			ctx,
-			portalIfaceRemote+".NotifyPointerAxisDiscrete",
+			portalIfaceRemote+".NotifyPointerMotionAbsolute",
 			0,
 			sess,
 			map[string]dbus.Variant{},
-			uint32(0),
-			int32(steps),
+			streamID,
+			float64(fromX),
+			float64(fromY),
 		).Err; err != nil {
 			return err
 		}
-	}
-	if steps := signedScrollSteps(deltaX); steps != 0 {
 		if err := obj.CallWithContext(
 			ctx,
-			portalIfaceRemote+".NotifyPointerAxisDiscrete",
+			portalIfaceRemote+".NotifyPointerButton",
 			0,
 			sess,
 			map[string]dbus.Variant{},
+			int32(0x110),
 			uint32(1),
-			int32(steps),
 		).Err; err != nil {
 			return err
 		}
-	}
-	return nil
+		if err := obj.CallWithContext(
+			ctx,
+			portalIfaceRemote+".NotifyPointerMotionAbsolute",
+			0,
+			sess,
+			map[string]dbus.Variant{},
+			streamID,
+			float64(toX),
+			float64(toY),
+		).Err; err != nil {
+			return err
+		}
+		return obj.CallWithContext(
+			ctx,
+			portalIfaceRemote+".NotifyPointerButton",
+			0,
+			sess,
+			map[string]dbus.Variant{},
+			int32(0x110),
+			uint32(0),
+		).Err
+	})
+}
+
+func (b *linuxWaylandBackend) ScrollMouse(ctx context.Context, x, y int, move bool, deltaX, deltaY int) error {
+	return b.withSession(ctx, func(sess dbus.ObjectPath, streamID uint32) error {
+		obj := b.conn.Object(portalDest, portalPath)
+		if move {
+			if err := obj.CallWithContext(
+				ctx,
+				portalIfaceRemote+".NotifyPointerMotionAbsolute",
+				0,
+				sess,
+				map[string]dbus.Variant{},
+				streamID,
+				float64(x),
+				float64(y),
+			).Err; err != nil {
+				return err
+			}
+		}
+		if steps := signedScrollSteps(deltaY); steps != 0 {
+			if err := obj.CallWithContext(
+				ctx,
+				portalIfaceRemote+".NotifyPointerAxisDiscrete",
+				0,
+				sess,
+				map[string]dbus.Variant{},
+				uint32(0),
+				int32(steps),
+			).Err; err != nil {
+				return err
+			}
+		}
+		if steps := signedScrollSteps(deltaX); steps != 0 {
+			if err := obj.CallWithContext(
+				ctx,
+				portalIfaceRemote+".NotifyPointerAxisDiscrete",
+				0,
+				sess,
+				map[string]dbus.Variant{},
+				uint32(1),
+				int32(steps),
+			).Err; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (b *linuxWaylandBackend) TypeText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	sess, _, err := b.ensureSession(ctx)
-	if err != nil {
-		return err
-	}
-	obj := b.conn.Object(portalDest, portalPath)
-	for _, sym := range textToKeysyms(text) {
-		if err := notifyPortalKeysym(ctx, obj, sess, sym, true); err != nil {
-			return err
+	syms := textToKeysyms(text)
+	return b.withSession(ctx, func(sess dbus.ObjectPath, _ uint32) error {
+		obj := b.conn.Object(portalDest, portalPath)
+		for _, sym := range syms {
+			if err := notifyPortalKeysym(ctx, obj, sess, sym, true); err != nil {
+				return err
+			}
+			if err := notifyPortalKeysym(ctx, obj, sess, sym, false); err != nil {
+				return err
+			}
 		}
-		if err := notifyPortalKeysym(ctx, obj, sess, sym, false); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (b *linuxWaylandBackend) PressKey(ctx context.Context, key string) error {
@@ -376,29 +366,26 @@ func (b *linuxWaylandBackend) PressKey(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	sess, _, err := b.ensureSession(ctx)
-	if err != nil {
-		return err
-	}
-	obj := b.conn.Object(portalDest, portalPath)
-
-	for _, ms := range modSyms {
-		if err := notifyPortalKeysym(ctx, obj, sess, ms, true); err != nil {
+	return b.withSession(ctx, func(sess dbus.ObjectPath, _ uint32) error {
+		obj := b.conn.Object(portalDest, portalPath)
+		for _, ms := range modSyms {
+			if err := notifyPortalKeysym(ctx, obj, sess, ms, true); err != nil {
+				return err
+			}
+		}
+		if err := notifyPortalKeysym(ctx, obj, sess, targetSym, true); err != nil {
 			return err
 		}
-	}
-	if err := notifyPortalKeysym(ctx, obj, sess, targetSym, true); err != nil {
-		return err
-	}
-	if err := notifyPortalKeysym(ctx, obj, sess, targetSym, false); err != nil {
-		return err
-	}
-	for i := len(modSyms) - 1; i >= 0; i-- {
-		if err := notifyPortalKeysym(ctx, obj, sess, modSyms[i], false); err != nil {
+		if err := notifyPortalKeysym(ctx, obj, sess, targetSym, false); err != nil {
 			return err
 		}
-	}
-	return nil
+		for i := len(modSyms) - 1; i >= 0; i-- {
+			if err := notifyPortalKeysym(ctx, obj, sess, modSyms[i], false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (b *linuxWaylandBackend) WaitSettle(ctx context.Context, _ string, timeout time.Duration) error {
@@ -407,6 +394,32 @@ func (b *linuxWaylandBackend) WaitSettle(ctx context.Context, _ string, timeout 
 
 func (b *linuxWaylandBackend) CursorPos() (int, int, bool) {
 	return 0, 0, false
+}
+
+func (b *linuxWaylandBackend) withSession(ctx context.Context, fn func(dbus.ObjectPath, uint32) error) error {
+	sess, streamID, err := b.ensureSession(ctx)
+	if err != nil {
+		return err
+	}
+	err = fn(sess, streamID)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	b.invalidateSession(sess)
+	sess2, streamID2, reopenErr := b.ensureSession(ctx)
+	if reopenErr != nil {
+		return err
+	}
+	return fn(sess2, streamID2)
+}
+
+func (b *linuxWaylandBackend) invalidateSession(sess dbus.ObjectPath) {
+	b.sessionMu.Lock()
+	if b.sessionHandle == sess {
+		b.sessionHandle = ""
+		b.streamNodeID = 0
+	}
+	b.sessionMu.Unlock()
 }
 
 func (b *linuxWaylandBackend) ensureSession(ctx context.Context) (dbus.ObjectPath, uint32, error) {
@@ -464,6 +477,13 @@ func (b *linuxWaylandBackend) ensureSession(ctx context.Context) (dbus.ObjectPat
 		return "", 0, err
 	}
 
+	// Attach monitor coordinate stream via ScreenCast.SelectSources so NotifyPointerMotionAbsolute
+	// receives a valid PipeWire stream node ID across GNOME Mutter, KDE KWin, and wlroots portals.
+	if err := b.selectScreenCastMonitor(ctx, obj, sessPath); err != nil {
+		closeOnErr()
+		return "", 0, err
+	}
+
 	startResults, err := b.callPortalRequest(ctx, func(token string) (dbus.ObjectPath, error) {
 		var reqPath dbus.ObjectPath
 		opts := map[string]dbus.Variant{
@@ -477,24 +497,64 @@ func (b *linuxWaylandBackend) ensureSession(ctx context.Context) (dbus.ObjectPat
 		return "", 0, err
 	}
 
-	if newToken, ok := startResults["restore_token"].Value().(string); ok && strings.TrimSpace(newToken) != "" {
-		_ = saveWaylandRestoreToken(b.stateDir, strings.TrimSpace(newToken))
-	}
-
-	var streamID uint32
-	if streamsVar, ok := startResults["streams"]; ok {
-		if streams, ok := streamsVar.Value().([]portalStream); ok && len(streams) > 0 {
-			streamID = streams[0].NodeID
-		} else if rawStreams, ok := streamsVar.Value().([][]any); ok && len(rawStreams) > 0 && len(rawStreams[0]) > 0 {
-			if id, ok := rawStreams[0][0].(uint32); ok {
-				streamID = id
-			}
+	if tokVar, hasTok := startResults["restore_token"]; hasTok {
+		if newToken, ok := tokVar.Value().(string); ok && strings.TrimSpace(newToken) != "" {
+			_ = saveWaylandRestoreToken(b.stateDir, strings.TrimSpace(newToken))
 		}
 	}
 
+	streamID := extractPortalStreamID(startResults["streams"])
 	b.sessionHandle = sessPath
 	b.streamNodeID = streamID
 	return sessPath, streamID, nil
+}
+
+func (b *linuxWaylandBackend) selectScreenCastMonitor(ctx context.Context, obj dbus.BusObject, sessPath dbus.ObjectPath) error {
+	_, err := b.callPortalRequest(ctx, func(token string) (dbus.ObjectPath, error) {
+		var reqPath dbus.ObjectPath
+		opts := map[string]dbus.Variant{
+			"handle_token": dbus.MakeVariant(token),
+			"types":        dbus.MakeVariant(uint32(1)),
+			"multiple":     dbus.MakeVariant(false),
+		}
+		err := obj.CallWithContext(ctx, portalIfaceCast+".SelectSources", 0, sessPath, opts).Store(&reqPath)
+		return reqPath, err
+	})
+	if err == nil {
+		return nil
+	}
+	var dbusErr dbus.Error
+	if errors.As(err, &dbusErr) && (strings.Contains(dbusErr.Name, "UnknownInterface") || strings.Contains(dbusErr.Name, "UnknownMethod")) {
+		return nil
+	}
+	return err
+}
+
+func extractPortalStreamID(streamsVar dbus.Variant) uint32 {
+	if streamsVar.Value() == nil {
+		return 0
+	}
+	switch streams := streamsVar.Value().(type) {
+	case []portalStream:
+		if len(streams) > 0 {
+			return streams[0].NodeID
+		}
+	case [][]any:
+		if len(streams) > 0 && len(streams[0]) > 0 {
+			if id, ok := streams[0][0].(uint32); ok {
+				return id
+			}
+		}
+	case []any:
+		if len(streams) > 0 {
+			if pair, ok := streams[0].([]any); ok && len(pair) > 0 {
+				if id, ok := pair[0].(uint32); ok {
+					return id
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func (b *linuxWaylandBackend) callPortalRequest(
