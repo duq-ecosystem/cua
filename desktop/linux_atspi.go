@@ -1193,6 +1193,8 @@ func isATSPIContainerRole(rawRole string) bool {
 		"split pane",
 		"layered pane",
 		"grouping",
+		"group",
+		"landmark",
 		"section",
 		"generic",
 		"unknown",
@@ -1207,8 +1209,9 @@ func isATSPITopLevelWindowRole(role, title string) bool {
 	switch role {
 	case "frame", "window", "dialog", "alert":
 		return true
-	case "filler":
-		// Qt5/Qt6 exposes QMainWindow/QWidget top-level windows under application as titled filler nodes.
+	case "filler", "application":
+		// Qt5/Qt6 exposes QMainWindow/QWidget top-level windows under application as titled filler nodes,
+		// and GTK4/libadwaita exposes AdwApplicationWindow/GtkApplicationWindow top-level children with role "application".
 		return title != ""
 	default:
 		return false

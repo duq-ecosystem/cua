@@ -381,3 +381,67 @@ func TestSnapshotPrunesOffscreenHacksAndSROnlyKeepsFocusedSkipLink(t *testing.T)
 		t.Fatalf("expected OnStep bounds to be clamped inside viewport, got %+v", stepBounds)
 	}
 }
+
+func TestSnapshotExtractsProseCodeAndJSONPreBlocks(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write([]byte(`{"custname":"Дак Калаш 🚀","size":"medium","ok":true}`))
+	})
+	mux.HandleFunc("/article", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html>
+<html>
+<head><title>Article Prose</title></head>
+<body style="margin:16px">
+  <h1>Release Notes</h1>
+  <p>First paragraph with <a href="#details">inline link</a> and prose.</p>
+  <blockquote>Important architecture quote.</blockquote>
+  <pre><code>go get github.com/duq-ecosystem/cua@latest</code></pre>
+</body>
+</html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	eng := newManagedTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Raw application/json response exposes its <pre> JSON payload directly in vision=false Snapshot.
+	jsonTab, err := eng.OpenTab(ctx, srv.URL+"/json")
+	if err != nil {
+		t.Fatalf("OpenTab(/json): %v", err)
+	}
+	jsonSnap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: jsonTab.ID})
+	if err != nil {
+		t.Fatalf("Snapshot(/json): %v", err)
+	}
+	foundJSON := false
+	for _, el := range jsonSnap.Elements {
+		if el.Role == "pre" && strings.Contains(el.Name, "Дак Калаш 🚀") && strings.Contains(el.Name, `"size":"medium"`) {
+			foundJSON = true
+		}
+		if el.Role == "generic" || el.Role == "statictext" {
+			t.Fatalf("pruned role %q leaked into /json snapshot: %+v", el.Role, el)
+		}
+	}
+	if !foundJSON {
+		t.Fatalf("expected /json <pre> payload in snapshot, got: %+v", jsonSnap.Elements)
+	}
+
+	// 2. HTML article exposes paragraph, blockquote, code, and interactive link without generic/statictext leaks.
+	artTab, err := eng.OpenTab(ctx, srv.URL+"/article")
+	if err != nil {
+		t.Fatalf("OpenTab(/article): %v", err)
+	}
+	artSnap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: artTab.ID, Vision: true, Marks: true})
+	if err != nil {
+		t.Fatalf("Snapshot(/article): %v", err)
+	}
+	findRefByRoleAndName(t, artSnap.Elements, "heading", "Release Notes")
+	findRefByRoleAndName(t, artSnap.Elements, "paragraph", "First paragraph with inline link and prose.")
+	findRefByRoleAndName(t, artSnap.Elements, "link", "inline link")
+	findRefByRoleAndName(t, artSnap.Elements, "blockquote", "Important architecture quote.")
+	findRefByRoleAndName(t, artSnap.Elements, "code", "go get github.com/duq-ecosystem/cua@latest")
+}

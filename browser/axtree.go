@@ -47,7 +47,6 @@ var containerRoles = map[string]struct{}{
 	"group":         {},
 	"section":       {},
 	"region":        {},
-	"paragraph":     {},
 	"div":           {},
 	"span":          {},
 	"list":          {},
@@ -74,6 +73,15 @@ var semanticTextRoles = map[string]struct{}{
 	"alert":        {},
 	"dialog":       {},
 }
+
+var proseTextRoles = map[string]struct{}{
+	"paragraph":  {},
+	"pre":        {},
+	"code":       {},
+	"blockquote": {},
+}
+
+const maxProseTextRunes = 1200
 
 func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions) (cua.Snapshot, map[string]nodeEntry, error) {
 	vpW, vpH, err := queryViewport(opCtx)
@@ -123,7 +131,7 @@ func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions)
 
 		var markElems []cua.Element
 		if opts.Marks {
-			markElems = scaleElementsForImage(elems, img, vpW, vpH)
+			markElems = scaleElementsForImage(filterMarkableElements(elems), img, vpW, vpH)
 		}
 		jpegBytes, _, _, err := cua.RenderMarks(img, markElems, opts.MaxEdge, defaultJPEGQual)
 		if err != nil {
@@ -133,6 +141,20 @@ func captureSnapshot(opCtx context.Context, snapID string, opts SnapshotOptions)
 	}
 
 	return snap, refs, nil
+}
+
+func filterMarkableElements(elems []cua.Element) []cua.Element {
+	if len(elems) == 0 {
+		return nil
+	}
+	out := make([]cua.Element, 0, len(elems))
+	for _, el := range elems {
+		if _, isProse := proseTextRoles[el.Role]; isProse {
+			continue
+		}
+		out = append(out, el)
+	}
+	return out
 }
 
 func scaleElementsForImage(elems []cua.Element, img image.Image, vpW, vpH int) []cua.Element {
@@ -210,7 +232,8 @@ func buildPrunedElements(opCtx context.Context, nodes []*accessibility.Node, vpW
 		}
 
 		role := axNodeRole(n)
-		if (!inTextControl || role != "generic") && shouldKeepNode(n) {
+		emitRole, emitName, keep := classifySnapshotNode(n, role, byID, inTextControl)
+		if keep {
 			focused, _ := axPropBool(n.Properties, accessibility.PropertyNameFocused)
 			bounds, visible, err := resolveVisibleBounds(opCtx, n.BackendDOMNodeID, vpW, vpH, focused)
 			if err != nil {
@@ -220,8 +243,8 @@ func buildPrunedElements(opCtx context.Context, nodes []*accessibility.Node, vpW
 				ref := fmt.Sprintf("e%d", len(elems)+1)
 				elems = append(elems, cua.Element{
 					Ref:    ref,
-					Role:   role,
-					Name:   strings.TrimSpace(axValueString(n.Name)),
+					Role:   emitRole,
+					Name:   emitName,
 					Value:  axValueString(n.Value),
 					States: extractStates(n.Properties),
 					Bounds: bounds,
@@ -233,7 +256,7 @@ func buildPrunedElements(opCtx context.Context, nodes []*accessibility.Node, vpW
 			}
 		}
 
-		childInTextControl := inTextControl || role == "textbox" || role == "searchbox" || role == "spinbutton"
+		childInTextControl := inTextControl || role == "textbox" || role == "searchbox" || role == "spinbutton" || role == "combobox"
 		for _, childID := range n.ChildIDs {
 			if child := byID[childID]; child != nil {
 				if err := walk(child, childInTextControl); err != nil {
@@ -259,6 +282,125 @@ func axNodeRole(n *accessibility.Node) string {
 		role = strings.ToLower(strings.TrimSpace(axValueString(n.ChromeRole)))
 	}
 	return role
+}
+
+func classifySnapshotNode(
+	n *accessibility.Node,
+	role string,
+	byID map[accessibility.NodeID]*accessibility.Node,
+	inTextControl bool,
+) (emitRole, emitName string, keep bool) {
+	if inTextControl {
+		if role == "generic" {
+			return "", "", false
+		}
+		if _, isProse := proseTextRoles[role]; isProse {
+			return "", "", false
+		}
+	}
+	if _, isProse := proseTextRoles[role]; isProse {
+		if n.Ignored || n.BackendDOMNodeID == 0 {
+			return "", "", false
+		}
+		if hidden, ok := axPropBool(n.Properties, accessibility.PropertyNameHidden); ok && hidden {
+			return "", "", false
+		}
+		name := strings.TrimSpace(axValueString(n.Name))
+		if name == "" {
+			preserveLines := role == "pre" || role == "code"
+			name = collectAXProseText(n, byID, preserveLines, maxProseTextRunes)
+		}
+		if name == "" && strings.TrimSpace(axValueString(n.Value)) == "" {
+			return "", "", false
+		}
+		return role, name, true
+	}
+	if !inTextControl && role == "generic" && !n.Ignored && n.BackendDOMNodeID != 0 && !hasInteractiveProperty(n.Properties) {
+		if rawPre, ok := extractTopLevelPreText(n, byID); ok {
+			return "pre", rawPre, true
+		}
+	}
+	if !shouldKeepNode(n) {
+		return "", "", false
+	}
+	return role, strings.TrimSpace(axValueString(n.Name)), true
+}
+
+func extractTopLevelPreText(n *accessibility.Node, byID map[accessibility.NodeID]*accessibility.Node) (string, bool) {
+	if len(n.ChildIDs) != 1 {
+		return "", false
+	}
+	parent := byID[n.ParentID]
+	if parent != nil {
+		pRole := axNodeRole(parent)
+		if pRole != "" && pRole != "none" && pRole != "rootwebarea" && pRole != "webarea" && pRole != "document" {
+			return "", false
+		}
+	}
+	child := byID[n.ChildIDs[0]]
+	if child == nil || child.Ignored || axNodeRole(child) != "statictext" {
+		return "", false
+	}
+	if hidden, ok := axPropBool(child.Properties, accessibility.PropertyNameHidden); ok && hidden {
+		return "", false
+	}
+	txt := truncateRunes(strings.TrimSpace(axValueString(child.Name)), maxProseTextRunes)
+	return txt, txt != ""
+}
+
+func collectAXProseText(
+	root *accessibility.Node,
+	byID map[accessibility.NodeID]*accessibility.Node,
+	preserveLines bool,
+	maxRunes int,
+) string {
+	var b strings.Builder
+	var visit func(cur *accessibility.Node)
+	visit = func(cur *accessibility.Node) {
+		if cur == nil || b.Len() >= maxRunes*4 {
+			return
+		}
+		if hidden, ok := axPropBool(cur.Properties, accessibility.PropertyNameHidden); ok && hidden {
+			return
+		}
+		r := axNodeRole(cur)
+		if r == "statictext" && !cur.Ignored {
+			b.WriteString(axValueString(cur.Name))
+			return
+		}
+		if r == "linebreak" && !cur.Ignored {
+			if preserveLines {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+			return
+		}
+		for _, cid := range cur.ChildIDs {
+			visit(byID[cid])
+		}
+	}
+	for _, cid := range root.ChildIDs {
+		visit(byID[cid])
+	}
+	raw := b.String()
+	if preserveLines {
+		raw = strings.TrimSpace(raw)
+	} else {
+		raw = strings.Join(strings.Fields(raw), " ")
+	}
+	return truncateRunes(raw, maxRunes)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 func shouldKeepNode(n *accessibility.Node) bool {

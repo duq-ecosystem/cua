@@ -2292,7 +2292,7 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		},
 	}
 	calcWin := &gtk4MockNode{
-		role:         "frame",
+		role:         "application", // GNOME 46 libadwaita AdwApplicationWindow exposes role "application"
 		name:         "Calculator",
 		states:       []uint32{visWord},
 		screenBounds: atspiExtents{X: 0, Y: 0, W: 360, H: 520},
@@ -2322,7 +2322,7 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		winBounds:    atspiExtents{X: 20, Y: 48, W: 320, H: 64},
 	}
 	innerGrid := &gtk4MockNode{
-		role:         "generic",
+		role:         "group", // GTK4/AdwToolbarView unnamed "group" container
 		name:         "   ",
 		states:       []uint32{visWord},
 		screenBounds: atspiExtents{X: 0, Y: 0, W: 320, H: 360},
@@ -2478,7 +2478,7 @@ func TestGTK4WindowRelativeCoordinatesAndFrameExtentsEndToEnd(t *testing.T) {
 		value  string
 		bounds cua.Rect
 	}{
-		"Calculator":     {role: "frame", bounds: cua.Rect{X: 780, Y: 290, W: 360, H: 520}},
+		"Calculator":     {role: "application", bounds: cua.Rect{X: 780, Y: 290, W: 360, H: 520}},
 		"Result Display": {role: "textbox", value: "6×7=42", bounds: cua.Rect{X: 800, Y: 338, W: 320, H: 64}},
 		"Expression":     {role: "textbox", value: "42", bounds: cua.Rect{X: 800, Y: 420, W: 240, H: 36}},
 		"7":              {role: "button", bounds: cua.Rect{X: 800, Y: 510, W: 68, H: 52}},
