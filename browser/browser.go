@@ -123,6 +123,12 @@ func (e *Engine) resolveBridgeLocked() *ExtensionBridge {
 	if stateDir == "" || e.mode() != ModeAuto {
 		return nil
 	}
+	// If another local daemon (e.g. a running node service) already published a live
+	// extension-bridge.json in stateDir, startBrowserSession connects to its peer cdpURL
+	// directly instead of overwriting its discovery file.
+	if readPeerBridgeCDPURL(stateDir) != "" {
+		return nil
+	}
 	label, color, _ := configPresenceSettings(e.cfg)
 	br, err := NewExtensionBridge(ExtensionBridgeConfig{
 		StateDir:   stateDir,
@@ -310,12 +316,21 @@ func startBrowserSession(
 			if err := callerCtx.Err(); err != nil {
 				return startedSession{}, err
 			}
+		} else if bridge == nil {
+			if peerCDP := readPeerBridgeCDPURL(cfg.BridgeStateDir); peerCDP != "" {
+				if res, err := startRemoteSession(callerCtx, baseCtx, peerCDP, true); err == nil {
+					return res, nil
+				}
+				if err := callerCtx.Err(); err != nil {
+					return startedSession{}, err
+				}
+			}
 		}
 
 		attachCtx, attachCancel := deriveOpContext(baseCtx, callerCtx)
-		wsURL, attachErr := resolveAutoAttachEndpoint(attachCtx, cfg)
+		endpoints := resolveAutoAttachEndpoints(attachCtx, cfg)
 		attachCancel()
-		if attachErr == nil && wsURL != "" {
+		for _, wsURL := range endpoints {
 			if res, err := startRemoteSession(callerCtx, baseCtx, wsURL, false); err == nil {
 				return res, nil
 			}

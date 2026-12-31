@@ -409,6 +409,9 @@ func (p *mockExtensionPeer) handle(sessionID, method string, params json.RawMess
 		case "Target.getTargets":
 			infos := make([]map[string]any, 0, len(p.tabs))
 			for _, tab := range p.tabs {
+				if tab.groupTitle == "" {
+					continue
+				}
 				infos = append(infos, map[string]any{
 					"targetId": fmt.Sprintf("%d", tab.id),
 					"type":     "page",
@@ -796,8 +799,13 @@ func TestExtensionBridgeAuthAndFullCDPRoundTrip(t *testing.T) {
 		t.Fatalf("ActivateTab: %v", err)
 	}
 	tabs, err := eng.Tabs(ctx)
-	if err != nil || len(tabs) != 2 {
-		t.Fatalf("Tabs = (%+v, %v), want 2 tabs (personal + opened)", tabs, err)
+	if err != nil || len(tabs) != 1 || tabs[0].ID != "101" {
+		t.Fatalf("Tabs = (%+v, %v), want only agent-managed tab 101 (personal tab hidden)", tabs, err)
+	}
+
+	// Verify /cdp/ rejects any non-empty Origin header.
+	if _, err := dialWS(ctx, bridge.CDPWSURL(), http.Header{"Origin": []string{"https://evil.example"}}); err == nil {
+		t.Fatal("expected /cdp/ to reject non-empty Origin header")
 	}
 
 	if err := eng.CloseTab(ctx, tab.ID); err != nil {
@@ -831,6 +839,7 @@ func TestServiceWorkerTabGroupingWithNodeVM(t *testing.T) {
 	}
 
 	bridge, err := NewExtensionBridge(ExtensionBridgeConfig{
+		StateDir:   extDir,
 		GroupTitle: "Agent",
 		GroupColor: "#F59E0B",
 	})
@@ -1086,9 +1095,33 @@ setInterval(() => {}, 1000);
 	})
 	defer func() { _ = eng.Close() }()
 
+	// Before any agent tab is opened, Tabs() must return [] (personal tab 10 is strictly isolated),
+	// and attempting CloseTab("10") must be rejected without removing personal tab 10!
+	initialTabs, err := eng.Tabs(ctx)
+	if err != nil || len(initialTabs) != 0 {
+		t.Fatalf("initial Tabs() = (%+v, %v), want empty (personal tab must not be exposed)", initialTabs, err)
+	}
+	if err := eng.CloseTab(ctx, "10"); err == nil {
+		t.Fatal("expected CloseTab on personal tab 10 to fail")
+	}
+
 	tab, err := eng.OpenTab(ctx, "https://example.com")
 	if err != nil {
 		t.Fatalf("OpenTab with real service_worker.js: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	// Verify a second Engine using BridgeStateDir reuses the live peer ExtensionBridge without clobbering extension-bridge.json.
+	peerEng := New(Config{
+		Mode:           ModeAuto,
+		BridgeStateDir: extDir,
+	})
+	peerTabs, err := peerEng.Tabs(ctx)
+	if err != nil || len(peerTabs) != 1 || peerTabs[0].ID != tab.ID {
+		t.Fatalf("peerEng.Tabs() = (%+v, %v), want [%s]", peerTabs, err, tab.ID)
+	}
+	_ = peerEng.Close()
+	if _, err := os.Stat(filepath.Join(extDir, bridgeDiscoveryFilename)); err != nil {
+		t.Fatalf("peerEng.Close() must not delete owner bridge discovery file: %v", err)
 	}
 	snap, err := eng.Snapshot(ctx, SnapshotOptions{TabID: tab.ID})
 	if err != nil {

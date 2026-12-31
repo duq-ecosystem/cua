@@ -14,6 +14,7 @@ const TAB_GROUP_COLORS = new Set([
 
 const ALARM_NAME = "cua-bridge-keepalive";
 const STORAGE_AGENT_TABS_KEY = "cuaAgentTabIds";
+const TAB_RESERVATION_MS = 10000;
 const RESTRICTED_PREFIXES = [
   "chrome://",
   "chrome-untrusted://",
@@ -40,6 +41,7 @@ let discoverTargets = false;
 let nextSessionSeq = 0;
 
 const agentTabIds = new Set();
+const reservedUntilByTab = new Map(); // tabId -> epoch ms
 const groupIdByWindow = new Map(); // windowId -> groupId
 const debuggerAttachedTabs = new Set(); // tabId
 const attachingByTab = new Map(); // tabId -> Promise<void>
@@ -89,16 +91,32 @@ function isRestrictedUrl(url) {
   return RESTRICTED_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
-function isBlankOrNewTabUrl(url) {
-  if (!url) return true;
+function isNewTabPageUrl(url) {
+  if (!url) return false;
   const lower = url.trim().toLowerCase();
   return (
-    lower === "" ||
-    lower === "about:blank" ||
     lower.startsWith("chrome://newtab") ||
     lower.startsWith("edge://newtab") ||
     lower.startsWith("brave://newtab")
   );
+}
+
+function reserveTab(tabId) {
+  reservedUntilByTab.set(tabId, Date.now() + TAB_RESERVATION_MS);
+}
+
+function releaseTabReservation(tabId) {
+  reservedUntilByTab.delete(tabId);
+}
+
+function isTabReserved(tabId) {
+  const until = reservedUntilByTab.get(tabId);
+  if (until === undefined) return false;
+  if (Date.now() >= until) {
+    reservedUntilByTab.delete(tabId);
+    return false;
+  }
+  return true;
 }
 
 async function persistAgentTabs() {
@@ -113,6 +131,7 @@ async function markAgentTab(tabId) {
 }
 
 async function unmarkAgentTab(tabId) {
+  releaseTabReservation(tabId);
   if (agentTabIds.delete(tabId)) {
     await persistAgentTabs();
   }
@@ -150,10 +169,9 @@ async function findExistingGroupId(windowId) {
   if (cached !== undefined) {
     try {
       const grp = await chrome.tabGroups.get(cached);
-      if (grp && grp.windowId === windowId) return grp.id;
-    } catch (_) {
-      groupIdByWindow.delete(windowId);
-    }
+      if (grp && grp.windowId === windowId && grp.title === config.groupTitle) return grp.id;
+    } catch (_) {}
+    groupIdByWindow.delete(windowId);
   }
   try {
     const groups = await chrome.tabGroups.query({ windowId, title: config.groupTitle });
@@ -163,6 +181,22 @@ async function findExistingGroupId(windowId) {
     }
   } catch (_) {}
   return undefined;
+}
+
+async function collectAgentGroupIds() {
+  const groupIds = new Set();
+  try {
+    const matching = await chrome.tabGroups.query({ title: config.groupTitle });
+    for (const g of matching) {
+      groupIds.add(g.id);
+      if (typeof g.windowId === "number") {
+        groupIdByWindow.set(g.windowId, g.id);
+      }
+    }
+  } catch (_) {
+    for (const [, gid] of groupIdByWindow) groupIds.add(gid);
+  }
+  return groupIds;
 }
 
 async function ensureTabInAgentGroup(tabId, windowId) {
@@ -198,16 +232,28 @@ async function isAgentManagedTab(tab) {
   return false;
 }
 
-async function resolveTargetWindowId() {
+async function requireAgentManagedTab(tabId) {
+  if (!Number.isInteger(tabId) || tabId <= 0) {
+    throw new Error(`Invalid targetId: ${tabId}`);
+  }
+  const tab = await chrome.tabs.get(tabId);
+  if (!(await isAgentManagedTab(tab))) {
+    throw new Error(`Target ${tabId} is outside the ${config.groupTitle} tab group`);
+  }
+  return tab;
+}
+
+async function resolveTargetWindow(desiredUrl) {
   try {
     const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-    if (win && typeof win.id === "number") return win.id;
+    if (win && typeof win.id === "number") return { windowId: win.id, initialTab: null };
   } catch (_) {}
   const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
   const chosen = wins.find((w) => w.focused) || wins[0];
-  if (chosen && typeof chosen.id === "number") return chosen.id;
-  const created = await chrome.windows.create({ url: "about:blank", focused: true, type: "normal" });
-  return created.id;
+  if (chosen && typeof chosen.id === "number") return { windowId: chosen.id, initialTab: null };
+  const created = await chrome.windows.create({ url: desiredUrl, focused: true, type: "normal" });
+  const initialTab = Array.isArray(created?.tabs) && created.tabs.length > 0 ? created.tabs[0] : null;
+  return { windowId: created.id, initialTab };
 }
 
 async function waitTabDebuggable(tabId, desiredUrl) {
@@ -223,32 +269,15 @@ async function waitTabDebuggable(tabId, desiredUrl) {
 }
 
 async function listTargetInfos() {
-  let focusedWinId = -1;
-  try {
-    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-    if (win && typeof win.id === "number") focusedWinId = win.id;
-  } catch (_) {}
-
   const tabs = await chrome.tabs.query({ windowType: "normal" });
-  const debuggable = tabs.filter((t) => typeof t.id === "number" && !isRestrictedUrl(t.url || t.pendingUrl || ""));
-
-  const groupIds = new Set();
-  for (const [, gid] of groupIdByWindow) groupIds.add(gid);
-  try {
-    const matching = await chrome.tabGroups.query({ title: config.groupTitle });
-    for (const g of matching) groupIds.add(g.id);
-  } catch (_) {}
-
-  const score = (t) => {
-    const inAgent = agentTabIds.has(t.id) || (typeof t.groupId === "number" && groupIds.has(t.groupId));
-    if (inAgent && t.active) return 0;
-    if (inAgent) return 1;
-    if (t.windowId === focusedWinId && t.active) return 2;
-    if (t.windowId === focusedWinId) return 3;
-    return 4;
-  };
-  debuggable.sort((a, b) => score(a) - score(b));
-  return debuggable.map((t) => tabToTargetInfo(t));
+  const groupIds = await collectAgentGroupIds();
+  const managed = tabs.filter((t) => {
+    if (typeof t.id !== "number") return false;
+    if (isRestrictedUrl(t.url || t.pendingUrl || "")) return false;
+    return agentTabIds.has(t.id) || (typeof t.groupId === "number" && groupIds.has(t.groupId));
+  });
+  managed.sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
+  return managed.map((t) => tabToTargetInfo(t));
 }
 
 async function ensureDebuggerAttached(tabId) {
@@ -302,27 +331,30 @@ async function detachAllSessionsForTab(tabId, detachDebugger) {
 async function handleCreateTarget(params) {
   const rawUrl = typeof params?.url === "string" ? params.url.trim() : "";
   const desiredUrl = rawUrl !== "" && !isRestrictedUrl(rawUrl) ? rawUrl : "about:blank";
-  const windowId = await resolveTargetWindowId();
-  const existingGroupId = await findExistingGroupId(windowId);
+  const { windowId, initialTab } = await resolveTargetWindow(desiredUrl);
 
-  let tab = null;
-  if (existingGroupId !== undefined) {
-    const groupTabs = await chrome.tabs.query({ windowId, groupId: existingGroupId });
-    const candidate = groupTabs.find((t) => {
-      if (typeof t.id !== "number" || hasActiveSession(t.id)) return false;
-      const curUrl = t.pendingUrl || t.url || "";
-      if (isBlankOrNewTabUrl(curUrl)) return true;
-      return desiredUrl !== "about:blank" && curUrl === desiredUrl;
-    });
-    if (candidate) {
-      const wasRestricted = isRestrictedUrl(candidate.url || "");
-      const needsUrlUpdate = wasRestricted || (candidate.url || "") !== desiredUrl;
-      tab = await chrome.tabs.update(
-        candidate.id,
-        needsUrlUpdate ? { url: desiredUrl, active: true } : { active: true },
-      );
-      if (wasRestricted) {
-        tab = await waitTabDebuggable(tab.id, desiredUrl);
+  let tab = initialTab;
+  if (!tab) {
+    const existingGroupId = await findExistingGroupId(windowId);
+    if (existingGroupId !== undefined) {
+      const groupTabs = await chrome.tabs.query({ windowId, groupId: existingGroupId });
+      const candidate = groupTabs.find((t) => {
+        if (typeof t.id !== "number" || hasActiveSession(t.id) || isTabReserved(t.id)) return false;
+        const curUrl = t.pendingUrl || t.url || "";
+        if (isNewTabPageUrl(curUrl)) return true;
+        return desiredUrl !== "about:blank" && curUrl === desiredUrl;
+      });
+      if (candidate) {
+        reserveTab(candidate.id);
+        const wasRestricted = isRestrictedUrl(candidate.url || "");
+        const needsUrlUpdate = wasRestricted || (candidate.url || "") !== desiredUrl;
+        tab = await chrome.tabs.update(
+          candidate.id,
+          needsUrlUpdate ? { url: desiredUrl, active: true } : { active: true },
+        );
+        if (wasRestricted) {
+          tab = await waitTabDebuggable(tab.id, desiredUrl);
+        }
       }
     }
   }
@@ -331,6 +363,7 @@ async function handleCreateTarget(params) {
     tab = await chrome.tabs.create({ windowId, url: desiredUrl, active: true });
   }
 
+  reserveTab(tab.id);
   await markAgentTab(tab.id);
   await ensureTabInAgentGroup(tab.id, tab.windowId);
   if (discoverTargets) {
@@ -341,14 +374,11 @@ async function handleCreateTarget(params) {
 
 async function handleAttachToTarget(params) {
   const tabId = Number(params?.targetId);
-  if (!Number.isInteger(tabId) || tabId <= 0) {
-    throw new Error(`Invalid targetId: ${params?.targetId}`);
-  }
-  const tab = await chrome.tabs.get(tabId);
+  const tab = await requireAgentManagedTab(tabId);
   await ensureDebuggerAttached(tabId);
-  if (await isAgentManagedTab(tab)) {
-    await ensureTabInAgentGroup(tabId, tab.windowId);
-  }
+  releaseTabReservation(tabId);
+  await markAgentTab(tabId);
+  await ensureTabInAgentGroup(tabId, tab.windowId);
 
   const sessionId = `cua-session-${++nextSessionSeq}`;
   sessionsById.set(sessionId, tabId);
@@ -412,13 +442,14 @@ async function handleBrowserCommand(method, params) {
       return { targetInfos: await listTargetInfos() };
     case "Target.getTargetInfo": {
       const tabId = Number(params?.targetId);
-      const tab = await chrome.tabs.get(tabId);
+      const tab = await requireAgentManagedTab(tabId);
       return { targetInfo: tabToTargetInfo(tab) };
     }
     case "Target.createTarget":
       return await handleCreateTarget(params);
     case "Target.activateTarget": {
       const tabId = Number(params?.targetId);
+      await requireAgentManagedTab(tabId);
       const tab = await chrome.tabs.update(tabId, { active: true });
       if (tab && typeof tab.windowId === "number") {
         await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
@@ -427,6 +458,7 @@ async function handleBrowserCommand(method, params) {
     }
     case "Target.closeTarget": {
       const tabId = Number(params?.targetId);
+      await requireAgentManagedTab(tabId);
       await detachAllSessionsForTab(tabId, true);
       await unmarkAgentTab(tabId);
       await chrome.tabs.remove(tabId);
@@ -474,7 +506,8 @@ async function handleSessionCommand(sessionId, method, params) {
     return await handleBrowserCommand(method, params);
   }
   if (method === "Target.getTargetInfo") {
-    const tab = await chrome.tabs.get(params?.targetId ? Number(params.targetId) : tabId);
+    const targetTabId = params?.targetId ? Number(params.targetId) : tabId;
+    const tab = await requireAgentManagedTab(targetTabId);
     return { targetInfo: tabToTargetInfo(tab, true) };
   }
   if (method === "Target.setAutoAttach" || method === "Inspector.enable") {
@@ -546,11 +579,30 @@ chrome.debugger.onDetach.addListener((source) => {
   detachAllSessionsForTab(tabId, false);
 });
 
+chrome.tabs.onCreated?.addListener((tab) => {
+  if (
+    tab &&
+    typeof tab.id === "number" &&
+    typeof tab.openerTabId === "number" &&
+    agentTabIds.has(tab.openerTabId)
+  ) {
+    markAgentTab(tab.id)
+      .then(() => ensureTabInAgentGroup(tab.id, tab.windowId))
+      .then(() => {
+        if (discoverTargets && !isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
+          sendEvent({ method: "Target.targetCreated", params: { targetInfo: tabToTargetInfo(tab) } });
+        }
+      })
+      .catch(() => {});
+  }
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const wasAgent = agentTabIds.has(tabId) || sessionsByTab.has(tabId);
   debuggerAttachedTabs.delete(tabId);
   unmarkAgentTab(tabId);
   detachAllSessionsForTab(tabId, false);
-  if (discoverTargets) {
+  if (wasAgent && discoverTargets) {
     sendEvent({ method: "Target.targetDestroyed", params: { targetId: String(tabId) } });
   }
 });
@@ -558,7 +610,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!discoverTargets || (!changeInfo.url && !changeInfo.title && !changeInfo.status)) return;
   if (isRestrictedUrl(tab?.url || "")) return;
-  sendEvent({ method: "Target.targetInfoChanged", params: { targetInfo: tabToTargetInfo(tab) } });
+  isAgentManagedTab(tab)
+    .then((managed) => {
+      if (managed) {
+        sendEvent({ method: "Target.targetInfoChanged", params: { targetInfo: tabToTargetInfo(tab) } });
+      }
+    })
+    .catch(() => {});
 });
 
 function connectWebSocket(wsUrl) {

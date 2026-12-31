@@ -78,9 +78,12 @@ func resolveAttachEndpoint(ctx context.Context, cfg Config) (string, error) {
 	return resolveExplicitCDPEndpoint(ctx, ep)
 }
 
-func resolveAutoAttachEndpoint(ctx context.Context, cfg Config) (string, error) {
+func resolveAutoAttachEndpoints(ctx context.Context, cfg Config) []string {
+	var endpoints []string
 	if ep := strings.TrimSpace(cfg.CDPEndpoint); ep != "" {
-		return resolveExplicitCDPEndpoint(ctx, ep)
+		if wsURL, err := resolveExplicitCDPEndpoint(ctx, ep); err == nil && wsURL != "" {
+			endpoints = append(endpoints, wsURL)
+		}
 	}
 	candidates := []string{
 		strings.TrimSpace(cfg.AttachUserDataDir),
@@ -96,11 +99,11 @@ func resolveAutoAttachEndpoint(ctx context.Context, cfg Config) (string, error) 
 			continue
 		}
 		seen[dir] = struct{}{}
-		if wsURL, err := ReadDevToolsEndpoint(dir); err == nil {
-			return wsURL, nil
+		if wsURL, err := ReadDevToolsEndpoint(dir); err == nil && wsURL != "" {
+			endpoints = append(endpoints, wsURL)
 		}
 	}
-	return "", errors.New("browser: no active DevToolsActivePort found")
+	return endpoints
 }
 
 func resolveExplicitCDPEndpoint(ctx context.Context, ep string) (string, error) {

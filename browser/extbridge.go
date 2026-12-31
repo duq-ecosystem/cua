@@ -40,6 +40,7 @@ type ExtensionBridgeConfig struct {
 
 type bridgeDiscoveryRecord struct {
 	WSURL      string `json:"wsURL"`
+	CDPURL     string `json:"cdpURL,omitempty"`
 	GroupTitle string `json:"groupTitle"`
 	GroupColor string `json:"groupColor"`
 	PID        int    `json:"pid"`
@@ -178,6 +179,7 @@ func (b *ExtensionBridge) writeDiscoveryFile(groupTitle, groupColor string) erro
 	}
 	raw, err := json.MarshalIndent(bridgeDiscoveryRecord{
 		WSURL:      b.extURL,
+		CDPURL:     b.cdpURL,
 		GroupTitle: groupTitle,
 		GroupColor: groupColor,
 		PID:        os.Getpid(),
@@ -187,6 +189,22 @@ func (b *ExtensionBridge) writeDiscoveryFile(groupTitle, groupColor string) erro
 	}
 	raw = append(raw, '\n')
 	return writeFileAtomic(b.stateFile, raw, 0o600)
+}
+
+func readPeerBridgeCDPURL(stateDir string) string {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(trimmed, bridgeDiscoveryFilename))
+	if err != nil {
+		return ""
+	}
+	var rec bridgeDiscoveryRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(rec.CDPURL)
 }
 
 // ExtensionWSURL returns the authenticated loopback WebSocket URL that the Chrome extension connects to.
@@ -328,10 +346,21 @@ func (b *ExtensionBridge) handleExtensionWS(w http.ResponseWriter, r *http.Reque
 	}
 	prev := b.extConn
 	b.extConn = ws
+	var staleClients []*wsConn
+	if prev != nil {
+		clear(b.pending)
+		for c := range b.cdpClients {
+			staleClients = append(staleClients, c)
+		}
+		clear(b.cdpClients)
+	}
 	var title, color string
 	b.mu.Unlock()
 	if prev != nil {
 		_ = prev.Close()
+	}
+	for _, c := range staleClients {
+		_ = c.Close()
 	}
 
 	b.mu.Lock()
@@ -423,6 +452,10 @@ func (b *ExtensionBridge) pumpExtension(ws *wsConn) {
 }
 
 func (b *ExtensionBridge) handleCDPClientWS(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	tok := strings.TrimPrefix(r.URL.Path, "/cdp/")
 	if !constantTimeEqual(tok, b.cdpToken) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
