@@ -296,10 +296,12 @@ func isGNOMESession(env func(string) (string, bool)) bool {
 	return false
 }
 
-// enableA11yStatus enables IsEnabled on org.a11y.Status, and also sets ScreenReaderEnabled
-// on non-GNOME sessions (where at-spi-bus-launcher does not alias ScreenReaderEnabled to
-// GNOME's org.gnome.desktop.a11y.applications screen-reader-enabled Orca autostart key).
+// enableA11yStatus enables IsEnabled on org.a11y.Status, propagates ACCESSIBILITY_ENABLED=1 to the
+// session D-Bus and systemd user manager so newly launched Chromium/Electron apps expose AT-SPI2
+// trees without starting GNOME Orca, and sets ScreenReaderEnabled on non-GNOME sessions (where
+// at-spi-bus-launcher does not alias ScreenReaderEnabled to GNOME's Orca autostart key).
 func enableA11yStatus(ctx context.Context, sessionConn *dbus.Conn, env func(string) (string, bool)) bool {
+	propagateSessionAccessibilityEnv(ctx, sessionConn)
 	busObj := sessionConn.Object("org.a11y.Bus", "/org/a11y/bus")
 	wasEnabled := false
 	var prevEn dbus.Variant
@@ -317,6 +319,22 @@ func enableA11yStatus(ctx context.Context, sessionConn *dbus.Conn, env func(stri
 	}
 	srErr := busObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "ScreenReaderEnabled", dbus.MakeVariant(true)).Err
 	return (!wasEnabled && enErr == nil) || (!wasScreenReader && srErr == nil)
+}
+
+func propagateSessionAccessibilityEnv(parent context.Context, sessionConn *dbus.Conn) {
+	if sessionConn == nil {
+		return
+	}
+	callCtx, cancel := context.WithTimeout(parent, 300*time.Millisecond)
+	defer cancel()
+	_ = sessionConn.Object("org.freedesktop.DBus", "/org/freedesktop/DBus").
+		CallWithContext(callCtx, "org.freedesktop.DBus.UpdateActivationEnvironment", 0, map[string]string{
+			"ACCESSIBILITY_ENABLED": "1",
+		}).Err
+	_ = sessionConn.Object("org.freedesktop.systemd1", "/org/freedesktop/systemd1").
+		CallWithContext(callCtx, "org.freedesktop.systemd1.Manager.SetEnvironment", 0, []string{
+			"ACCESSIBILITY_ENABLED=1",
+		}).Err
 }
 
 func connectConfiguredSessionDBus(env func(string) (string, bool)) (*dbus.Conn, error) {

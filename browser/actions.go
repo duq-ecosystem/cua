@@ -50,6 +50,7 @@ type Action struct {
 	Ref       string     `json:"ref,omitempty"`
 	X         int        `json:"x,omitempty"`
 	Y         int        `json:"y,omitempty"`
+	ToRef     string     `json:"to_ref,omitempty"`
 	ToX       int        `json:"to_x,omitempty"`
 	ToY       int        `json:"to_y,omitempty"`
 	Text      string     `json:"text,omitempty"`
@@ -136,12 +137,29 @@ func (e *Engine) Act(ctx context.Context, tabID, snapshotID string, steps []Acti
 				Snapshot:   freshSnap,
 			}, fmt.Errorf("%w at step %d", err, i)
 		}
+		execStep := step
+		if step.Kind == ActDrag && strings.TrimSpace(step.ToRef) != "" {
+			toTarget, toErr := resolveRefTarget(opCtx, step.ToRef, snapID, snapRefs)
+			releaseRemoteObject(opCtx, toTarget.objectID)
+			if toErr != nil {
+				releaseRemoteObject(opCtx, target.objectID)
+				cancel()
+				freshSnap, _ := e.captureAndStoreSnapshotLocked(ctx, ts, snapOpts)
+				return ActResult{
+					Completed:  i,
+					EvalOutput: evalOut,
+					Snapshot:   freshSnap,
+				}, fmt.Errorf("%w at step %d", toErr, i)
+			}
+			execStep.ToX = toTarget.bounds.X + toTarget.bounds.W/2
+			execStep.ToY = toTarget.bounds.Y + toTarget.bounds.H/2
+		}
 
 		if hooks.OnStep != nil {
 			hooks.OnStep(i, step, target.boundsPtr())
 		}
 
-		stepEval, interrupted, reason, err := runActionStep(opCtx, step, target, batchTracker, hooks.ShouldInterrupt)
+		stepEval, interrupted, reason, err := runActionStep(opCtx, execStep, target, batchTracker, hooks.ShouldInterrupt)
 		if err == nil && !interrupted && step.Kind == ActNavigate {
 			e.ensureTabPresence(opCtx)
 		}
@@ -293,7 +311,11 @@ func (t resolvedTarget) center(step Action) (float64, float64) {
 }
 
 func resolveStepTarget(opCtx context.Context, step Action, snapID string, snapRefs map[string]nodeEntry) (resolvedTarget, error) {
-	refKey := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(step.Ref), "@"))
+	return resolveRefTarget(opCtx, step.Ref, snapID, snapRefs)
+}
+
+func resolveRefTarget(opCtx context.Context, rawRef, snapID string, snapRefs map[string]nodeEntry) (resolvedTarget, error) {
+	refKey := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawRef), "@"))
 	if refKey == "" {
 		return resolvedTarget{}, nil
 	}

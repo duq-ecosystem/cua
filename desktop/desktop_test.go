@@ -1203,3 +1203,69 @@ func TestDriverCloseWindow(t *testing.T) {
 		t.Fatal("expected error closing unknown window")
 	}
 }
+
+func TestActProjectsVisionWindowOffsetAndDownscaleCoordinates(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Simulate a maximized 1854x1048 desktop window offset by Ubuntu's 66px dock and GNOME's 32px top bar.
+	// RenderMarks downscales 1854x1048 -> 1280x724 (scale = 1280/1854 = 0.6904).
+	backend := &fakePlatformBackend{
+		windows: []Window{
+			{ID: "0x4e00004", Title: "Obsidian", Focused: true, Bounds: cua.Rect{X: 66, Y: 32, W: 1854, H: 1048}},
+		},
+		captureImg:     solidImage(1854, 1048, color.RGBA{R: 18, G: 22, B: 30, A: 255}),
+		captureOriginX: 66,
+		captureOriginY: 32,
+		elements: []rawElement{
+			{Role: "tree item", Name: "Personal", Bounds: cua.Rect{X: 150, Y: 210, W: 180, H: 28}},
+			{Role: "tree item", Name: "Coding", Bounds: cua.Rect{X: 150, Y: 320, W: 180, H: 28}},
+		},
+	}
+
+	drv := newDriver(backend)
+	snap, err := drv.Snapshot(ctx, SnapshotOptions{
+		WindowID: "0x4e00004",
+		Vision:   true,
+		Marks:    true,
+	})
+	if err != nil {
+		t.Fatalf("Snapshot(Vision=true) error = %v", err)
+	}
+	if snap.Width != 1280 || snap.Height != 724 {
+		t.Fatalf("Snapshot dimensions = %dx%d, want 1280x724", snap.Width, snap.Height)
+	}
+
+	// Screen target (150, 210) appears in the 1280x724 JPEG at ((150-66)*1280/1854, (210-32)*724/1048) = (58, 123).
+	var stepRect *cua.Rect
+	res, err := drv.Act(ctx, snap.ID, []cua.Action{
+		{Kind: cua.ActClick, X: 58, Y: 123},
+		{Kind: cua.ActDrag, Ref: "@e1", ToRef: "@e2"},
+		{Kind: cua.ActDrag, X: 58, Y: 123, ToX: 58, ToY: 199},
+	}, true, cua.Hooks{
+		OnStep: func(idx int, _ cua.Action, b *cua.Rect) {
+			if idx == 0 && b != nil {
+				cp := *b
+				stepRect = &cp
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Act() error = %v", err)
+	}
+	if res.Completed != 3 || len(backend.clicks) != 1 || len(backend.drags) != 2 {
+		t.Fatalf("unexpected Act outcome res=%+v clicks=%+v drags=%+v", res, backend.clicks, backend.drags)
+	}
+	if got := backend.clicks[0]; got.x != 150 || got.y != 210 {
+		t.Fatalf("projected vision click = (%d,%d), want (150,210)", got.x, got.y)
+	}
+	if stepRect == nil || stepRect.X != 150 || stepRect.Y != 210 {
+		t.Fatalf("OnStep projected bounds = %+v, want (150,210)", stepRect)
+	}
+	if d0 := backend.drags[0]; d0.fromX != 240 || d0.fromY != 224 || d0.toX != 240 || d0.toY != 334 {
+		t.Fatalf("ref->to_ref drag = %+v, want (240,224)->(240,334)", d0)
+	}
+	if d1 := backend.drags[1]; d1.fromX != 150 || d1.fromY != 210 || d1.toX != 150 || d1.toY != 320 {
+		t.Fatalf("projected xy->to_xy drag = %+v, want (150,210)->(150,320)", d1)
+	}
+}

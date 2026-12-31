@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -295,10 +296,30 @@ type platformBackend interface {
 	Close() error
 }
 
+type visionFrame struct {
+	active  bool
+	originX int
+	originY int
+	srcW    int
+	srcH    int
+	imgW    int
+	imgH    int
+}
+
+func (f visionFrame) project(x, y int) (int, int) {
+	if !f.active || f.imgW <= 0 || f.imgH <= 0 || f.srcW <= 0 || f.srcH <= 0 {
+		return x, y
+	}
+	sx := f.originX + int(math.Round(float64(x)*float64(f.srcW)/float64(f.imgW)))
+	sy := f.originY + int(math.Round(float64(y)*float64(f.srcH)/float64(f.imgH)))
+	return sx, sy
+}
+
 type cachedSnapshot struct {
 	id       string
 	windowID string
 	elements map[string]rawElement
+	frame    visionFrame
 }
 
 type driver struct {
@@ -435,6 +456,7 @@ func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapsh
 		Elements: elems,
 	}
 
+	var frame visionFrame
 	if opts.Vision {
 		if capErr != nil {
 			return cua.Snapshot{}, capErr
@@ -459,9 +481,19 @@ func (d *driver) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapsh
 		snap.JPEG = jpegBytes
 		snap.Width = w
 		snap.Height = h
+		sb := img.Bounds()
+		frame = visionFrame{
+			active:  w > 0 && h > 0 && sb.Dx() > 0 && sb.Dy() > 0,
+			originX: originX,
+			originY: originY,
+			srcW:    sb.Dx(),
+			srcH:    sb.Dy(),
+			imgW:    w,
+			imgH:    h,
+		}
 	}
 
-	snap.ID = d.storeSnapshot(opts.WindowID, cachedMap)
+	snap.ID = d.storeSnapshot(opts.WindowID, cachedMap, frame)
 	return snap, nil
 }
 
@@ -526,38 +558,44 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 			return cua.ActResult{Completed: i, Snapshot: fresh}, err
 		}
 
-		ref := strings.TrimPrefix(step.Ref, "@")
+		ref := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(step.Ref), "@"))
 		var bounds cua.Rect
 		var boundsPtr *cua.Rect
 		if ref != "" {
-			if snap == nil {
+			var err error
+			bounds, err = resolveSnapshotElement(ctx, snap, ref)
+			if err != nil {
 				fresh, _ := d.Snapshot(ctx, freshOpts)
-				return cua.ActResult{Completed: i, Snapshot: fresh}, fmt.Errorf("cua/desktop: element @%s not found (no cached snapshot)", ref)
-			}
-			tracked, ok := snap.elements[ref]
-			if !ok {
-				fresh, _ := d.Snapshot(ctx, freshOpts)
-				return cua.ActResult{Completed: i, Snapshot: fresh}, fmt.Errorf("cua/desktop: element @%s not found in snapshot %s", ref, snap.id)
-			}
-			bounds = tracked.Bounds
-			if tracked.Verify != nil {
-				liveBounds, alive := tracked.Verify(ctx)
-				if !alive {
-					fresh, _ := d.Snapshot(ctx, freshOpts)
-					return cua.ActResult{Completed: i, Snapshot: fresh}, fmt.Errorf("cua/desktop: element @%s is stale or no longer present", ref)
-				}
-				bounds = liveBounds
+				return cua.ActResult{Completed: i, Snapshot: fresh}, err
 			}
 			b := bounds
 			boundsPtr = &b
 		}
 
+		hasTarget := ref != "" || step.X != 0 || step.Y != 0
 		tx, ty := step.X, step.Y
 		if ref != "" {
 			tx = bounds.X + bounds.W/2
 			ty = bounds.Y + bounds.H/2
+		} else if snap != nil && isPositionalStep(step, hasTarget) {
+			tx, ty = snap.frame.project(tx, ty)
 		}
-		hasTarget := ref != "" || step.X != 0 || step.Y != 0
+
+		toX, toY := step.ToX, step.ToY
+		if step.Kind == cua.ActDrag {
+			if toRef := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(step.ToRef), "@")); toRef != "" {
+				toBounds, err := resolveSnapshotElement(ctx, snap, toRef)
+				if err != nil {
+					fresh, _ := d.Snapshot(ctx, freshOpts)
+					return cua.ActResult{Completed: i, Snapshot: fresh}, err
+				}
+				toX = toBounds.X + toBounds.W/2
+				toY = toBounds.Y + toBounds.H/2
+			} else if snap != nil {
+				toX, toY = snap.frame.project(toX, toY)
+			}
+		}
+
 		if boundsPtr == nil && isPositionalStep(step, hasTarget) {
 			b := cua.Rect{X: tx, Y: ty, W: 1, H: 1}
 			boundsPtr = &b
@@ -567,7 +605,7 @@ func (d *driver) Act(ctx context.Context, snapshotID string, steps []cua.Action,
 			hooks.OnStep(i, step, boundsPtr)
 		}
 
-		interruptReason, interrupted, err := d.execStep(ctx, targetWindowID, step, tx, ty, hasTarget, drift, checkGuard)
+		interruptReason, interrupted, err := d.execStep(ctx, targetWindowID, step, tx, ty, toX, toY, hasTarget, drift, checkGuard)
 		if err != nil {
 			fresh, _ := d.Snapshot(ctx, freshOpts)
 			return cua.ActResult{Completed: i, Snapshot: fresh}, err
@@ -694,11 +732,31 @@ func (d *driver) evalPointerGuard(ctx context.Context, drift *CursorDriftGuard, 
 	}
 }
 
+func resolveSnapshotElement(ctx context.Context, snap *cachedSnapshot, ref string) (cua.Rect, error) {
+	if snap == nil {
+		return cua.Rect{}, fmt.Errorf("cua/desktop: element @%s not found (no cached snapshot)", ref)
+	}
+	tracked, ok := snap.elements[ref]
+	if !ok {
+		return cua.Rect{}, fmt.Errorf("cua/desktop: element @%s not found in snapshot %s", ref, snap.id)
+	}
+	bounds := tracked.Bounds
+	if tracked.Verify != nil {
+		liveBounds, alive := tracked.Verify(ctx)
+		if !alive {
+			return cua.Rect{}, fmt.Errorf("cua/desktop: element @%s is stale or no longer present", ref)
+		}
+		bounds = liveBounds
+	}
+	return bounds, nil
+}
+
 func (d *driver) execStep(
 	ctx context.Context,
 	targetWindowID string,
 	step cua.Action,
 	tx, ty int,
+	toX, toY int,
 	hasTarget bool,
 	drift *CursorDriftGuard,
 	shouldInterrupt func() (string, bool),
@@ -729,10 +787,10 @@ func (d *driver) execStep(
 		drift.Record(tx, ty)
 		return "", false, nil
 	case cua.ActDrag:
-		if err := d.backend.DragMouse(ctx, tx, ty, step.ToX, step.ToY); err != nil {
+		if err := d.backend.DragMouse(ctx, tx, ty, toX, toY); err != nil {
 			return "", false, err
 		}
-		drift.Record(step.ToX, step.ToY)
+		drift.Record(toX, toY)
 		return "", false, nil
 	case cua.ActScroll:
 		if err := d.backend.ScrollMouse(ctx, tx, ty, hasTarget, step.DeltaX, step.DeltaY); err != nil {
@@ -940,7 +998,7 @@ func (d *driver) bestEffortTitle(ctx context.Context, windowID string) string {
 	return ""
 }
 
-func (d *driver) storeSnapshot(windowID string, elements map[string]rawElement) string {
+func (d *driver) storeSnapshot(windowID string, elements map[string]rawElement, frame visionFrame) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.nextID++
@@ -949,6 +1007,7 @@ func (d *driver) storeSnapshot(windowID string, elements map[string]rawElement) 
 		id:       id,
 		windowID: windowID,
 		elements: elements,
+		frame:    frame,
 	}
 	d.order = append(d.order, id)
 	for len(d.order) > maxCachedSnapshots {

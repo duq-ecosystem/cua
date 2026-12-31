@@ -125,6 +125,7 @@ type Action struct {
 	Ref       string     `json:"ref,omitempty"`
 	X         int        `json:"x,omitempty"`
 	Y         int        `json:"y,omitempty"`
+	ToRef     string     `json:"to_ref,omitempty"`
 	ToX       int        `json:"to_x,omitempty"`
 	ToY       int        `json:"to_y,omitempty"`
 	Text      string     `json:"text,omitempty"`
