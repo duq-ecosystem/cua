@@ -102,7 +102,7 @@ func newFlagSet(cfg *cliConfig, output io.Writer) *flag.FlagSet {
 	fs.BoolVar(&cfg.browser, "browser", true, "enable browser MCP tools when a browser backend is linked")
 	fs.BoolVar(&cfg.desktop, "desktop", true, "enable desktop screen MCP tools")
 	fs.BoolVar(&cfg.headless, "headless", true, "run managed browser in headless mode")
-	fs.StringVar(&cfg.browserMode, "browser-mode", browserModeManaged, `browser connection mode ("managed" or "attach")`)
+	fs.StringVar(&cfg.browserMode, "browser-mode", browserModeManaged, `browser mode: "auto", "managed", or "attach"`)
 	fs.StringVar(&cfg.cdpEndpoint, "cdp-endpoint", "", "Chrome DevTools Protocol WebSocket or HTTP endpoint for attach mode")
 	fs.StringVar(&cfg.userDataDir, "user-data-dir", "", "persistent browser user data directory")
 	fs.StringVar(&cfg.stateDir, "state-dir", "", "state directory for desktop backend permissions")

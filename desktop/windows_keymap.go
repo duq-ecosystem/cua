@@ -86,6 +86,7 @@ var winNamedKeys = map[string]uint16{
 	"lshift":       winVKLShift,
 	"rshift":       winVKRShift,
 	"alt":          winVKMenu,
+	"option":       winVKMenu,
 	"menu":         winVKMenu,
 	"lalt":         winVKLMenu,
 	"ralt":         winVKRMenu,
@@ -100,6 +101,7 @@ var winNamedKeys = map[string]uint16{
 	"contextmenu":  winVKApps,
 	"enter":        winVKReturn,
 	"return":       winVKReturn,
+	"kp_enter":     winVKReturn,
 	"tab":          winVKTab,
 	"backspace":    winVKBack,
 	"bs":           winVKBack,
@@ -150,11 +152,10 @@ var winNamedKeys = map[string]uint16{
 	"equal":        winVKOEMPlus,
 	"equals":       winVKOEMPlus,
 	"=":            winVKOEMPlus,
-	"plus":         winVKOEMPlus,
-	"+":            winVKOEMPlus,
 	"comma":        winVKOEMComma,
 	",":            winVKOEMComma,
 	"minus":        winVKOEMMinus,
+	"subtract":     winVKOEMMinus,
 	"-":            winVKOEMMinus,
 	"period":       winVKOEMPer,
 	"dot":          winVKOEMPer,
@@ -175,6 +176,38 @@ var winNamedKeys = map[string]uint16{
 	"'":            winVKOEM7,
 }
 
+var winShiftedKeys = map[string]uint16{
+	"plus":       winVKOEMPlus,
+	"+":          winVKOEMPlus,
+	"colon":      winVKOEM1,
+	":":          winVKOEM1,
+	"underscore": winVKOEMMinus,
+	"_":          winVKOEMMinus,
+	"braceleft":  winVKOEM4,
+	"{":          winVKOEM4,
+	"braceright": winVKOEM6,
+	"}":          winVKOEM6,
+	"asciitilde": winVKOEM3,
+	"tilde":      winVKOEM3,
+	"~":          winVKOEM3,
+	"quotedbl":   winVKOEM7,
+	"\"":         winVKOEM7,
+	"?":          winVKOEM2,
+	"<":          winVKOEMComma,
+	">":          winVKOEMPer,
+	"|":          winVKOEM5,
+	"!":          '1',
+	"@":          '2',
+	"#":          '3',
+	"$":          '4',
+	"%":          '5',
+	"^":          '6',
+	"&":          '7',
+	"*":          '8',
+	"(":          '9',
+	")":          '0',
+}
+
 // parseWin32KeyChord parses a key or modifier chord (e.g. "Ctrl+C", "Ctrl+Shift+Esc",
 // "Return", "ArrowUp") into ordered Win32 Virtual-Key codes.
 func parseWin32KeyChord(chord string) ([]uint16, error) {
@@ -191,15 +224,27 @@ func parseWin32KeyChord(chord string) ([]uint16, error) {
 		return nil, err
 	}
 
-	vks := make([]uint16, 0, len(parts))
+	vks := make([]uint16, 0, len(parts)+1)
 	for _, part := range parts {
-		vk, err := lookupWin32VK(part)
+		vk, shifted, err := lookupWin32VK(part)
 		if err != nil {
 			return nil, err
+		}
+		if shifted && !hasWin32ShiftVK(vks) {
+			vks = append(vks, winVKShift)
 		}
 		vks = append(vks, vk)
 	}
 	return vks, nil
+}
+
+func hasWin32ShiftVK(vks []uint16) bool {
+	for _, vk := range vks {
+		if vk == winVKShift || vk == winVKLShift || vk == winVKRShift {
+			return true
+		}
+	}
+	return false
 }
 
 func splitKeyChordParts(chord string) ([]string, error) {
@@ -246,15 +291,18 @@ func splitKeyChordParts(chord string) ([]string, error) {
 	return parts, nil
 }
 
-func lookupWin32VK(token string) (uint16, error) {
+func lookupWin32VK(token string) (uint16, bool, error) {
 	lower := strings.ToLower(token)
 	if vk, ok := winNamedKeys[lower]; ok {
-		return vk, nil
+		return vk, false, nil
+	}
+	if vk, ok := winShiftedKeys[lower]; ok {
+		return vk, true, nil
 	}
 
 	if strings.HasPrefix(lower, "f") && len(lower) >= 2 && len(lower) <= 3 {
 		if n, err := strconv.Atoi(lower[1:]); err == nil && n >= 1 && n <= 24 {
-			return winVKF1 + uint16(n-1), nil
+			return winVKF1 + uint16(n-1), false, nil
 		}
 	}
 
@@ -262,17 +310,17 @@ func lookupWin32VK(token string) (uint16, error) {
 	if len(runes) == 1 {
 		r := runes[0]
 		if r >= 'a' && r <= 'z' {
-			return uint16(unicode.ToUpper(r)), nil
+			return uint16(unicode.ToUpper(r)), false, nil
 		}
 		if r >= 'A' && r <= 'Z' {
-			return uint16(r), nil
+			return uint16(r), false, nil
 		}
 		if r >= '0' && r <= '9' {
-			return uint16(r), nil
+			return uint16(r), false, nil
 		}
 	}
 
-	return 0, fmt.Errorf("cua/desktop: unknown Win32 key %q", token)
+	return 0, false, fmt.Errorf("cua/desktop: unknown Win32 key %q", token)
 }
 
 func isWin32ExtendedVK(vk uint16) bool {

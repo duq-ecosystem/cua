@@ -238,6 +238,16 @@ func TestParseFlags(t *testing.T) {
 				},
 			},
 			{
+				name: "browser_mode_auto",
+				args: []string{"--browser", "--browser-mode=auto", "--headless=false"},
+				want: cliConfig{
+					browser:     true,
+					desktop:     false,
+					headless:    false,
+					browserMode: "auto",
+				},
+			},
+			{
 				name: "desktop_only",
 				args: []string{"--desktop"},
 				want: cliConfig{

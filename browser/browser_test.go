@@ -83,6 +83,33 @@ func TestParseKeyChord(t *testing.T) {
 		{spec: "Ctrl+Shift+a", wantKey: "A", wantMods: kb.ModifierCtrl | kb.ModifierShift},
 		{spec: "A", wantKey: "A", wantMods: kb.ModifierShift},
 		{spec: "a", wantKey: "a", wantMods: kb.ModifierNone},
+		{spec: "+", wantKey: "+", wantMods: kb.ModifierNone},
+		{spec: "Ctrl++", wantKey: "+", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+plus", wantKey: "+", wantMods: kb.ModifierCtrl},
+		{spec: "Control+comma", wantKey: ",", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+Shift+period", wantKey: ".", wantMods: kb.ModifierCtrl | kb.ModifierShift},
+		{spec: "Ctrl+dot", wantKey: ".", wantMods: kb.ModifierCtrl},
+		{spec: "Alt+slash", wantKey: "/", wantMods: kb.ModifierAlt},
+		{spec: "Option+backslash", wantKey: "\\", wantMods: kb.ModifierAlt},
+		{spec: "Ctrl+semicolon", wantKey: ";", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+colon", wantKey: ":", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+apostrophe", wantKey: "'", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+quote", wantKey: "'", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+quotedbl", wantKey: "\"", wantMods: kb.ModifierCtrl},
+		{spec: "Super+bracketleft", wantKey: "[", wantMods: kb.ModifierMeta},
+		{spec: "Command+bracketright", wantKey: "]", wantMods: kb.ModifierMeta},
+		{spec: "Ctrl+braceleft", wantKey: "{", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+braceright", wantKey: "}", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+minus", wantKey: "-", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+subtract", wantKey: "-", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+underscore", wantKey: "_", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+equal", wantKey: "=", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+equals", wantKey: "=", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+grave", wantKey: "`", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+backquote", wantKey: "`", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+asciitilde", wantKey: "~", wantMods: kb.ModifierCtrl},
+		{spec: "Ctrl+tilde", wantKey: "~", wantMods: kb.ModifierCtrl},
+		{spec: " ", wantKey: " ", wantMods: kb.ModifierNone},
 	}
 
 	for _, tc := range cases {
@@ -95,6 +122,12 @@ func TestParseKeyChord(t *testing.T) {
 				t.Fatalf("parseKeyChord(%q) = (%q, %v), want (%q, %v)", tc.spec, key, mods, tc.wantKey, tc.wantMods)
 			}
 		})
+	}
+
+	for _, bad := range []string{"", "Ctrl+", "Ctrl+Shift+", "+a", "BogusMod+a", "Ctrl+UnknownKey"} {
+		if _, _, err := parseKeyChord(bad); err == nil {
+			t.Fatalf("expected parseKeyChord(%q) error", bad)
+		}
 	}
 }
 
@@ -112,10 +145,11 @@ func TestBrowserActionKindValid(t *testing.T) {
 		ActDrag,
 		ActNavigate,
 		ActEvalJS,
+		ActWait,
 		ActWaitSettle,
 	}
-	if len(validKinds) != 13 {
-		t.Fatalf("expected 13 browser ActionKind values, got %d", len(validKinds))
+	if len(validKinds) != 14 {
+		t.Fatalf("expected 14 browser ActionKind values, got %d", len(validKinds))
 	}
 	for _, k := range validKinds {
 		if !k.Valid() {
@@ -150,7 +184,10 @@ func TestActAllActionKinds(t *testing.T) {
     <button id="dbl-btn" type="button">Double Target</button>
     <button id="rclick-btn" type="button">Right Target</button>
     <button id="hover-btn" type="button">Hover Target</button>
-    <div id="drag-handle" role="button" tabindex="0" style="width:80px;height:36px;background:#3b82f6;color:#fff;display:flex;align-items:center;justify-content:center">Drag Box</div>
+    <div style="display:flex;gap:80px;align-items:center">
+      <div id="drag-handle" role="button" tabindex="0" style="width:80px;height:36px;background:#3b82f6;color:#fff;display:flex;align-items:center;justify-content:center">Drag Box</div>
+      <div id="drop-zone" role="button" tabindex="0" aria-label="Drop Zone" style="width:80px;height:36px;border:1px dashed #666;display:flex;align-items:center;justify-content:center">Drop Zone</div>
+    </div>
     <button id="async-btn" type="button">Spawn Delayed</button>
     <div id="async-slot"></div>
   </div>
@@ -245,7 +282,15 @@ func TestActAllActionKinds(t *testing.T) {
 	rclickRef := findRefByRoleAndName(t, snap.Elements, "button", "Right Target")
 	hoverRef := findRefByRoleAndName(t, snap.Elements, "button", "Hover Target")
 	dragEl := findElementByRoleAndName(t, snap.Elements, "button", "Drag Box")
+	dropRef := findRefByRoleAndName(t, snap.Elements, "button", "Drop Zone")
 	asyncRef := findRefByRoleAndName(t, snap.Elements, "button", "Spawn Delayed")
+
+	// Verify ActDrag with invalid ToRef fails cleanly and returns a refreshed snapshot.
+	if _, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
+		{Kind: ActDrag, Ref: dragEl.Ref, ToRef: "@e9999"},
+	}, false, Hooks{}); err == nil {
+		t.Fatal("expected ActDrag with unknown ToRef to return an error")
+	}
 
 	res, err := eng.Act(ctx, tab.ID, snap.ID, []Action{
 		{Kind: ActFill, Ref: fillRef, Text: "filled-value"},
@@ -258,7 +303,7 @@ func TestActAllActionKinds(t *testing.T) {
 		{Kind: ActDoubleClick, Ref: dblRef},
 		{Kind: ActRightClick, Ref: rclickRef},
 		{Kind: ActHover, Ref: hoverRef},
-		{Kind: ActDrag, Ref: dragEl.Ref, ToX: dragEl.Bounds.X + dragEl.Bounds.W/2 + 120, ToY: dragEl.Bounds.Y + dragEl.Bounds.H/2},
+		{Kind: ActDrag, Ref: dragEl.Ref, ToRef: dropRef},
 		{Kind: ActClick, Ref: asyncRef},
 		{Kind: ActWaitSettle, TimeoutMs: 1000},
 		{Kind: ActScroll, DeltaY: 300},

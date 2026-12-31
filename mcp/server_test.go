@@ -671,12 +671,32 @@ func TestSegregatedActionSchemasAndScreenActRejectsBrowserOnlyKinds(t *testing.T
 		"browser_act": browserActSchemaJSON,
 		"screen_act":  screenActSchemaJSON,
 	} {
+		if !strings.Contains(schemaJSON, `"to_ref"`) {
+			t.Fatalf("%s schema missing to_ref: %s", name, schemaJSON)
+		}
 		if !strings.Contains(schemaJSON, `"wait"`) || !strings.Contains(schemaJSON, `"wait_settle"`) {
 			t.Fatalf("%s schema missing wait/wait_settle: %s", name, schemaJSON)
 		}
 		if !strings.Contains(schemaJSON, "fixed timed delay") || !strings.Contains(schemaJSON, "dynamic UI stabilization") {
 			t.Fatalf("%s schema missing description distinguishing wait vs wait_settle: %s", name, schemaJSON)
 		}
+	}
+
+	// Verify both browser_act and screen_act accept drag with to_ref under additionalProperties: false.
+	browser.actResult = cuamcp.BrowserActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "b-drag"}}
+	bDragRes := callTool(t, cs, "browser_act", map[string]any{
+		"steps": []map[string]any{{"kind": "drag", "ref": "@e1", "to_ref": "@e2"}},
+	})
+	if bDragRes.IsError || len(browser.lastActSteps) != 1 || browser.lastActSteps[0].ToRef != "@e2" {
+		t.Fatalf("browser_act drag to_ref failed: isErr=%v steps=%+v", bDragRes.IsError, browser.lastActSteps)
+	}
+
+	desktop.actResult = cua.ActResult{Completed: 1, Snapshot: cua.Snapshot{ID: "d-drag"}}
+	sDragRes := callTool(t, cs, "screen_act", map[string]any{
+		"steps": []map[string]any{{"kind": "drag", "ref": "@e1", "to_ref": "@e2"}},
+	})
+	if sDragRes.IsError || len(desktop.lastActSteps) != 1 || desktop.lastActSteps[0].ToRef != "@e2" {
+		t.Fatalf("screen_act drag to_ref failed: isErr=%v steps=%+v", sDragRes.IsError, desktop.lastActSteps)
 	}
 
 	// Verify both browser_act and screen_act accept explicit "wait" with timeout_ms.

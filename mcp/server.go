@@ -22,7 +22,7 @@ const (
 	DefaultServerName = "cua-mcp"
 
 	// DefaultServerVersion is the implementation version advertised by NewServer when Config.Version is empty.
-	DefaultServerVersion = "0.2.2"
+	DefaultServerVersion = "0.4.4"
 )
 
 // Tab describes a single open browser tab returned by a [BrowserBackend].
@@ -444,6 +444,7 @@ func actionStepSchemaWithKinds(kinds []string) map[string]any {
 				"description": `Action primitive to execute. Use "wait" for a fixed timed delay of timeout_ms milliseconds, and "wait_settle" for dynamic UI stabilization that returns early once the UI settles (up to timeout_ms).`,
 			},
 			"ref":     map[string]any{"type": "string"},
+			"to_ref":  map[string]any{"type": "string"},
 			"x":       map[string]any{"type": "integer"},
 			"y":       map[string]any{"type": "integer"},
 			"to_x":    map[string]any{"type": "integer"},

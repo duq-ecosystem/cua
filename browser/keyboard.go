@@ -95,40 +95,73 @@ func typeText(opCtx context.Context, target resolvedTarget, text string) error {
 }
 
 var namedKeys = map[string]string{
-	"enter":      kb.Enter,
-	"return":     kb.Enter,
-	"tab":        kb.Tab,
-	"escape":     kb.Escape,
-	"esc":        kb.Escape,
-	"backspace":  kb.Backspace,
-	"delete":     kb.Delete,
-	"del":        kb.Delete,
-	"space":      " ",
-	"arrowup":    kb.ArrowUp,
-	"up":         kb.ArrowUp,
-	"arrowdown":  kb.ArrowDown,
-	"down":       kb.ArrowDown,
-	"arrowleft":  kb.ArrowLeft,
-	"left":       kb.ArrowLeft,
-	"arrowright": kb.ArrowRight,
-	"right":      kb.ArrowRight,
-	"home":       kb.Home,
-	"end":        kb.End,
-	"pageup":     kb.PageUp,
-	"pagedown":   kb.PageDown,
-	"insert":     kb.Insert,
-	"f1":         kb.F1,
-	"f2":         kb.F2,
-	"f3":         kb.F3,
-	"f4":         kb.F4,
-	"f5":         kb.F5,
-	"f6":         kb.F6,
-	"f7":         kb.F7,
-	"f8":         kb.F8,
-	"f9":         kb.F9,
-	"f10":        kb.F10,
-	"f11":        kb.F11,
-	"f12":        kb.F12,
+	"enter":        kb.Enter,
+	"return":       kb.Enter,
+	"kp_enter":     kb.Enter,
+	"tab":          kb.Tab,
+	"escape":       kb.Escape,
+	"esc":          kb.Escape,
+	"backspace":    kb.Backspace,
+	"delete":       kb.Delete,
+	"del":          kb.Delete,
+	"space":        " ",
+	"spacebar":     " ",
+	"arrowup":      kb.ArrowUp,
+	"up":           kb.ArrowUp,
+	"arrowdown":    kb.ArrowDown,
+	"down":         kb.ArrowDown,
+	"arrowleft":    kb.ArrowLeft,
+	"left":         kb.ArrowLeft,
+	"arrowright":   kb.ArrowRight,
+	"right":        kb.ArrowRight,
+	"home":         kb.Home,
+	"end":          kb.End,
+	"pageup":       kb.PageUp,
+	"page_up":      kb.PageUp,
+	"pgup":         kb.PageUp,
+	"prior":        kb.PageUp,
+	"pagedown":     kb.PageDown,
+	"page_down":    kb.PageDown,
+	"pgdn":         kb.PageDown,
+	"next":         kb.PageDown,
+	"insert":       kb.Insert,
+	"ins":          kb.Insert,
+	"f1":           kb.F1,
+	"f2":           kb.F2,
+	"f3":           kb.F3,
+	"f4":           kb.F4,
+	"f5":           kb.F5,
+	"f6":           kb.F6,
+	"f7":           kb.F7,
+	"f8":           kb.F8,
+	"f9":           kb.F9,
+	"f10":          kb.F10,
+	"f11":          kb.F11,
+	"f12":          kb.F12,
+	"plus":         "+",
+	"comma":        ",",
+	"period":       ".",
+	"dot":          ".",
+	"slash":        "/",
+	"backslash":    "\\",
+	"semicolon":    ";",
+	"colon":        ":",
+	"apostrophe":   "'",
+	"quote":        "'",
+	"quotedbl":     "\"",
+	"bracketleft":  "[",
+	"bracketright": "]",
+	"braceleft":    "{",
+	"braceright":   "}",
+	"minus":        "-",
+	"subtract":     "-",
+	"underscore":   "_",
+	"equal":        "=",
+	"equals":       "=",
+	"grave":        "`",
+	"backquote":    "`",
+	"asciitilde":   "~",
+	"tilde":        "~",
 }
 
 func pressKey(opCtx context.Context, target resolvedTarget, step Action) error {
@@ -156,6 +189,12 @@ func pressKey(opCtx context.Context, target resolvedTarget, step Action) error {
 }
 
 func parseKeyChord(spec string) (string, kb.Modifier, error) {
+	if spec == " " {
+		return " ", kb.ModifierNone, nil
+	}
+	if strings.TrimSpace(spec) == "" {
+		return "", kb.ModifierNone, errors.New("browser: empty key chord")
+	}
 	if spec == "+" {
 		return "+", kb.ModifierNone, nil
 	}
@@ -188,11 +227,11 @@ func parseKeyChord(spec string) (string, kb.Modifier, error) {
 		}
 	}
 
-	rawKey := parts[len(parts)-1]
+	rawKey := strings.TrimSpace(parts[len(parts)-1])
 	if rawKey == "" {
-		rawKey = " "
+		return "", kb.ModifierNone, fmt.Errorf("browser: missing target key in %q", spec)
 	}
-	if mapped, ok := namedKeys[strings.ToLower(strings.TrimSpace(rawKey))]; ok {
+	if mapped, ok := namedKeys[strings.ToLower(rawKey)]; ok {
 		return mapped, mods, nil
 	}
 	runes := []rune(rawKey)
