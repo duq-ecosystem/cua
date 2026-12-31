@@ -23,10 +23,12 @@ var newBrowserBackend = func(opts browserOptions) (cuamcp.BrowserBackend, func()
 	switch opts.Mode {
 	case "", browserModeManaged:
 		mode = browser.ModeManaged
+	case browserModeAuto:
+		mode = browser.ModeAuto
 	case browserModeAttach:
 		mode = browser.ModeAttach
 	default:
-		return nil, nil, fmt.Errorf("unsupported browser mode %q (want %q or %q)", opts.Mode, browserModeManaged, browserModeAttach)
+		return nil, nil, fmt.Errorf("unsupported browser mode %q (want %q, %q, or %q)", opts.Mode, browserModeAuto, browserModeManaged, browserModeAttach)
 	}
 
 	eng := browser.New(browser.Config{

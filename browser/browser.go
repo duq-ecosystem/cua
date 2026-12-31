@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,10 +18,11 @@ import (
 	"github.com/chromedp/chromedp/remote"
 )
 
-// Mode controls whether the browser engine launches its own Chromium process or attaches to an existing one.
+// Mode controls whether the browser engine connects via ExtensionBridge / CDP attach or launches a managed Chromium process.
 type Mode string
 
 const (
+	ModeAuto    Mode = "auto"
 	ModeManaged Mode = "managed"
 	ModeAttach  Mode = "attach"
 )
@@ -33,28 +35,40 @@ type Config struct {
 	CDPEndpoint string
 	Headless    bool
 	// PresenceLabel enables a non-interactive visual presence border and corner badge on
-	// headed tabs when non-empty (ignored when Headless is true).
+	// headed tabs when non-empty (ignored when Headless is true), and names the tab group
+	// created by the browser bridge extension.
 	PresenceLabel string
-	// PresenceColor sets the CSS color of the presence border and indicator dot
-	// (defaults to "#F59E0B" when PresenceLabel is non-empty and PresenceColor is empty).
+	// PresenceColor sets the CSS color of the presence border, indicator dot, and tab group
+	// (defaults to "#F59E0B" -> "orange" when PresenceLabel is non-empty and PresenceColor is empty).
 	PresenceColor string
+	// ExtensionBridge supplies an already-running loopback ExtensionBridge for ModeAuto.
+	ExtensionBridge *ExtensionBridge
+	// BridgeStateDir optionally specifies a directory where ModeAuto lazily starts an internal
+	// ExtensionBridge (writing extension-bridge.json) when ExtensionBridge is nil.
+	BridgeStateDir string
+	// AttachUserDataDir optionally specifies the Chrome user-data directory probed for
+	// DevToolsActivePort in ModeAuto so UserDataDir can remain dedicated to ModeManaged fallback.
+	AttachUserDataDir string
 
 	forcePresenceForTest bool
 }
 
-// Engine manages a Chromium session (managed or attached) and exposes tab, snapshot, and action operations.
+// Engine manages a Chromium session (extension-bridged, attached, or managed) and exposes tab, snapshot, and action operations.
 type Engine struct {
 	cfg Config
 
 	mu                sync.Mutex
 	baseCtx           context.Context
 	baseCancel        context.CancelFunc
+	ownedBridge       *ExtensionBridge
 	allocCtx          context.Context
 	allocCancel       context.CancelFunc
 	browserCtx        context.Context
 	browserCancel     context.CancelFunc
 	started           bool
 	closed            bool
+	sessionAttach     bool
+	sessionViaExt     bool
 	starting          chan struct{}
 	bootstrapTargetID string
 	activeTabID       string
@@ -67,18 +81,91 @@ type Engine struct {
 func New(cfg Config) *Engine {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Engine{
-		cfg:        cfg,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		tabs:       make(map[string]*tabSession),
+		cfg:           cfg,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
+		sessionAttach: effectiveMode(cfg) == ModeAttach,
+		tabs:          make(map[string]*tabSession),
 	}
 }
 
-func (e *Engine) isAttachMode() bool {
-	return e.cfg.Mode == ModeAttach
+func effectiveMode(cfg Config) Mode {
+	if strings.TrimSpace(string(cfg.Mode)) == "" {
+		if cfg.Headless {
+			return ModeManaged
+		}
+		return ModeAuto
+	}
+	return cfg.Mode
+}
+
+func (e *Engine) mode() Mode {
+	return effectiveMode(e.cfg)
+}
+
+func (e *Engine) isSessionAttach() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.started {
+		return e.sessionAttach
+	}
+	return e.mode() == ModeAttach
+}
+
+func (e *Engine) resolveBridgeLocked() *ExtensionBridge {
+	if e.cfg.ExtensionBridge != nil {
+		return e.cfg.ExtensionBridge
+	}
+	if e.ownedBridge != nil {
+		return e.ownedBridge
+	}
+	stateDir := strings.TrimSpace(e.cfg.BridgeStateDir)
+	if stateDir == "" || e.mode() != ModeAuto {
+		return nil
+	}
+	label, color, _ := configPresenceSettings(e.cfg)
+	br, err := NewExtensionBridge(ExtensionBridgeConfig{
+		StateDir:   stateDir,
+		GroupTitle: label,
+		GroupColor: color,
+	})
+	if err != nil {
+		return nil
+	}
+	e.ownedBridge = br
+	return br
+}
+
+func (e *Engine) shouldUpgradeIdleAutoSessionLocked() bool {
+	if !e.started || e.sessionViaExt || len(e.tabs) > 0 || e.mode() != ModeAuto {
+		return false
+	}
+	br := e.cfg.ExtensionBridge
+	if br == nil {
+		br = e.ownedBridge
+	}
+	return br != nil && br.Connected()
 }
 
 func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, error) {
+	return e.ensureStartedInternal(callerCtx, true)
+}
+
+func (e *Engine) ensureAutoAttachedIfAvailable(callerCtx context.Context) (context.Context, bool, error) {
+	browserCtx, err := e.ensureStartedInternal(callerCtx, false)
+	if err != nil {
+		if callerCtx.Err() != nil {
+			return nil, false, callerCtx.Err()
+		}
+		return nil, false, nil
+	}
+	if browserCtx == nil {
+		return nil, false, nil
+	}
+	return browserCtx, true, nil
+}
+
+func (e *Engine) ensureStartedInternal(callerCtx context.Context, allowManagedFallback bool) (context.Context, error) {
 	for {
 		if err := callerCtx.Err(); err != nil {
 			return nil, err
@@ -89,7 +176,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 			e.mu.Unlock()
 			return nil, errors.New("browser: engine is closed")
 		}
-		if e.started && e.browserCtx != nil && e.browserCtx.Err() == nil {
+		if e.started && e.browserCtx != nil && e.browserCtx.Err() == nil && !e.shouldUpgradeIdleAutoSessionLocked() {
 			browserCtx := e.browserCtx
 			e.mu.Unlock()
 			return browserCtx, nil
@@ -108,8 +195,10 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 		}
 
 		var staleTabs []*tabSession
+		var staleBrowserCtx context.Context
 		var staleBrowserCancel context.CancelFunc
 		var staleAllocCancel context.CancelFunc
+		staleAttach := e.sessionAttach
 		if e.started {
 			for _, ts := range e.tabs {
 				staleTabs = append(staleTabs, ts)
@@ -117,6 +206,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 			clear(e.tabs)
 			e.activeTabID = ""
 			e.bootstrapTargetID = ""
+			staleBrowserCtx = e.browserCtx
 			staleBrowserCancel = e.browserCancel
 			staleAllocCancel = e.allocCancel
 			e.browserCtx = nil
@@ -124,13 +214,15 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 			e.allocCtx = nil
 			e.allocCancel = nil
 			e.started = false
+			e.sessionAttach = false
+			e.sessionViaExt = false
 		}
 
 		waitCh := make(chan struct{})
 		e.starting = waitCh
 		baseCtx := e.baseCtx
 		cfg := e.cfg
-		attach := e.isAttachMode()
+		bridge := e.resolveBridgeLocked()
 		e.mu.Unlock()
 
 		for _, ts := range staleTabs {
@@ -138,6 +230,7 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 				ts.cancel()
 			}
 		}
+		gracefulCloseManagedBrowser(staleBrowserCtx, staleAttach)
 		if staleBrowserCancel != nil {
 			staleBrowserCancel()
 		}
@@ -145,79 +238,158 @@ func (e *Engine) ensureStarted(callerCtx context.Context) (context.Context, erro
 			staleAllocCancel()
 		}
 
-		allocCtx, allocCancel, browserCtx, browserCancel, bootstrapID, startErr := startBrowserSession(callerCtx, baseCtx, cfg, attach)
+		res, startErr := startBrowserSession(callerCtx, baseCtx, cfg, bridge, allowManagedFallback)
 
 		e.mu.Lock()
 		e.starting = nil
 		close(waitCh)
-		if startErr != nil {
+		if startErr != nil || res.browserCtx == nil {
 			e.mu.Unlock()
 			return nil, startErr
 		}
 		if e.closed {
 			e.mu.Unlock()
-			if browserCancel != nil {
-				browserCancel()
+			if res.browserCancel != nil {
+				res.browserCancel()
 			}
-			if allocCancel != nil {
-				allocCancel()
+			if res.allocCancel != nil {
+				res.allocCancel()
 			}
 			return nil, errors.New("browser: engine is closed")
 		}
-		e.allocCtx = allocCtx
-		e.allocCancel = allocCancel
-		e.browserCtx = browserCtx
-		e.browserCancel = browserCancel
-		e.bootstrapTargetID = bootstrapID
+		e.allocCtx = res.allocCtx
+		e.allocCancel = res.allocCancel
+		e.browserCtx = res.browserCtx
+		e.browserCancel = res.browserCancel
+		e.bootstrapTargetID = res.bootstrapTargetID
+		e.sessionAttach = res.attach
+		e.sessionViaExt = res.viaExt
 		e.started = true
 		e.mu.Unlock()
-		return browserCtx, nil
+		return res.browserCtx, nil
 	}
 }
 
-func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach bool) (
-	allocCtx context.Context,
-	allocCancel context.CancelFunc,
-	browserCtx context.Context,
-	browserCancel context.CancelFunc,
-	bootstrapTargetID string,
-	err error,
-) {
-	if attach {
+type startedSession struct {
+	allocCtx          context.Context
+	allocCancel       context.CancelFunc
+	browserCtx        context.Context
+	browserCancel     context.CancelFunc
+	bootstrapTargetID string
+	attach            bool
+	viaExt            bool
+}
+
+func startBrowserSession(
+	callerCtx, baseCtx context.Context,
+	cfg Config,
+	bridge *ExtensionBridge,
+	allowManagedFallback bool,
+) (startedSession, error) {
+	switch effectiveMode(cfg) {
+	case ModeAttach:
 		attachCtx, attachCancel := deriveOpContext(baseCtx, callerCtx)
 		wsURL, err := resolveAttachEndpoint(attachCtx, cfg)
 		attachCancel()
 		if err != nil {
-			return nil, nil, nil, nil, "", err
+			return startedSession{}, err
 		}
-		allocCtx, allocCancel = remote.NewAllocator(baseCtx, wsURL)
-		browserCtx, browserCancel = chromedp.NewContext(allocCtx, chromedp.WithDetachOnCancel())
-	} else {
-		execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+9)
-		execOpts = append(execOpts, chromedp.DefaultExecAllocatorOptions[:]...)
-		if !cfg.Headless {
-			execOpts = append(execOpts, chromedp.VisibleWindow)
+		return startRemoteSession(callerCtx, baseCtx, wsURL, false)
+	case ModeAuto:
+		if bridge != nil {
+			if label, color, active := configPresenceSettings(cfg); active {
+				bridge.SetBranding(label, color)
+			} else if strings.TrimSpace(cfg.PresenceLabel) != "" {
+				bridge.SetBranding(cfg.PresenceLabel, cfg.PresenceColor)
+			}
 		}
-		if shouldDisableChromiumSandbox(cfg.Headless, os.Geteuid()) {
-			execOpts = append(execOpts, chromedp.NoSandbox)
+		if bridge != nil && bridge.waitReadyInGraceWindow(callerCtx) {
+			if res, err := startRemoteSession(callerCtx, baseCtx, bridge.CDPWSURL(), true); err == nil {
+				return res, nil
+			}
+			if err := callerCtx.Err(); err != nil {
+				return startedSession{}, err
+			}
 		}
-		execOpts = append(execOpts,
-			chromedp.DisableGPU,
-			chromedp.Flag("disable-dev-shm-usage", true),
-			chromedp.Flag("force-renderer-accessibility", true),
-			chromedp.Flag("hide-crash-restore-bubble", true),
-			chromedp.Flag("disable-session-crashed-bubble", true),
-			chromedp.WindowSize(defaultViewportW, defaultViewportH),
-		)
-		if cfg.BinaryPath != "" {
-			execOpts = append(execOpts, chromedp.ExecPath(cfg.BinaryPath))
+
+		attachCtx, attachCancel := deriveOpContext(baseCtx, callerCtx)
+		wsURL, attachErr := resolveAutoAttachEndpoint(attachCtx, cfg)
+		attachCancel()
+		if attachErr == nil && wsURL != "" {
+			if res, err := startRemoteSession(callerCtx, baseCtx, wsURL, false); err == nil {
+				return res, nil
+			}
+			if err := callerCtx.Err(); err != nil {
+				return startedSession{}, err
+			}
 		}
-		if cfg.UserDataDir != "" {
-			execOpts = append(execOpts, chromedp.UserDataDir(cfg.UserDataDir))
+		if err := callerCtx.Err(); err != nil {
+			return startedSession{}, err
 		}
-		allocCtx, allocCancel = chromedp.NewExecAllocator(baseCtx, execOpts...)
-		browserCtx, browserCancel = chromedp.NewContext(allocCtx)
+		if !allowManagedFallback {
+			return startedSession{}, nil
+		}
+		return startManagedSession(callerCtx, baseCtx, cfg)
+	case ModeManaged:
+		return startManagedSession(callerCtx, baseCtx, cfg)
+	default:
+		return startedSession{}, fmt.Errorf("browser: unsupported mode %q", cfg.Mode)
 	}
+}
+
+func startRemoteSession(callerCtx, baseCtx context.Context, wsURL string, viaExt bool) (startedSession, error) {
+	allocCtx, allocCancel := remote.NewAllocator(baseCtx, wsURL)
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx, chromedp.WithDetachOnCancel())
+
+	if err := runInitWithCaller(callerCtx, func() {
+		browserCancel()
+		allocCancel()
+	}, func() error {
+		_, err := chromedp.Targets(browserCtx)
+		return err
+	}); err != nil {
+		browserCancel()
+		allocCancel()
+		return startedSession{}, fmt.Errorf("browser: start session: %w", err)
+	}
+
+	return startedSession{
+		allocCtx:      allocCtx,
+		allocCancel:   allocCancel,
+		browserCtx:    browserCtx,
+		browserCancel: browserCancel,
+		attach:        true,
+		viaExt:        viaExt,
+	}, nil
+}
+
+func startManagedSession(callerCtx, baseCtx context.Context, cfg Config) (startedSession, error) {
+	execOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+9)
+	execOpts = append(execOpts, chromedp.DefaultExecAllocatorOptions[:]...)
+	if !cfg.Headless {
+		execOpts = append(execOpts, chromedp.VisibleWindow)
+	}
+	if shouldDisableChromiumSandbox(cfg.Headless, os.Geteuid()) {
+		execOpts = append(execOpts, chromedp.NoSandbox)
+	}
+	execOpts = append(execOpts,
+		chromedp.DisableGPU,
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("force-renderer-accessibility", true),
+		chromedp.Flag("hide-crash-restore-bubble", true),
+		chromedp.Flag("disable-session-crashed-bubble", true),
+		chromedp.WindowSize(defaultViewportW, defaultViewportH),
+	)
+	if cfg.BinaryPath != "" {
+		execOpts = append(execOpts, chromedp.ExecPath(cfg.BinaryPath))
+	}
+	if cfg.UserDataDir != "" {
+		execOpts = append(execOpts, chromedp.UserDataDir(cfg.UserDataDir))
+	}
+
+	allocCtx, allocCancel := chromedp.NewExecAllocator(baseCtx, execOpts...)
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
+	var bootstrapTargetID string
 
 	if err := runInitWithCaller(callerCtx, func() {
 		browserCancel()
@@ -226,9 +398,6 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 		infos, err := chromedp.Targets(browserCtx)
 		if err != nil {
 			return err
-		}
-		if attach {
-			return nil
 		}
 		for _, info := range infos {
 			if info != nil && info.Type == "page" && info.TargetID != "" {
@@ -245,10 +414,18 @@ func startBrowserSession(callerCtx, baseCtx context.Context, cfg Config, attach 
 	}); err != nil {
 		browserCancel()
 		allocCancel()
-		return nil, nil, nil, nil, "", fmt.Errorf("browser: start session: %w", err)
+		return startedSession{}, fmt.Errorf("browser: start session: %w", err)
 	}
 
-	return allocCtx, allocCancel, browserCtx, browserCancel, bootstrapTargetID, nil
+	return startedSession{
+		allocCtx:          allocCtx,
+		allocCancel:       allocCancel,
+		browserCtx:        browserCtx,
+		browserCancel:     browserCancel,
+		bootstrapTargetID: bootstrapTargetID,
+		attach:            false,
+		viaExt:            false,
+	}, nil
 }
 
 func waitFirstPageTarget(browserCtx context.Context) (string, error) {
@@ -318,7 +495,7 @@ func (e *Engine) stopSessionIfCurrent(browserCtx context.Context) {
 		e.mu.Unlock()
 		return
 	}
-	attach := e.isAttachMode()
+	attach := e.sessionAttach
 	tabs := make([]*tabSession, 0, len(e.tabs))
 	for _, ts := range e.tabs {
 		tabs = append(tabs, ts)
@@ -333,6 +510,8 @@ func (e *Engine) stopSessionIfCurrent(browserCtx context.Context) {
 	e.allocCtx = nil
 	e.allocCancel = nil
 	e.started = false
+	e.sessionAttach = false
+	e.sessionViaExt = false
 	e.mu.Unlock()
 
 	for _, ts := range tabs {
@@ -357,7 +536,9 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closed = true
-	attach := e.isAttachMode()
+	attach := e.sessionAttach
+	ownedBridge := e.ownedBridge
+	e.ownedBridge = nil
 	tabs := make([]*tabSession, 0, len(e.tabs))
 	for _, ts := range e.tabs {
 		tabs = append(tabs, ts)
@@ -388,6 +569,9 @@ func (e *Engine) Close() error {
 	}
 	if baseCancel != nil {
 		baseCancel()
+	}
+	if ownedBridge != nil {
+		_ = ownedBridge.Close()
 	}
 	return nil
 }

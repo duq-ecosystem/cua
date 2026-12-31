@@ -17,23 +17,31 @@ const (
 	presenceHostID       = "__cua_presence_host"
 )
 
-func (e *Engine) presenceActive() bool {
-	if strings.TrimSpace(e.cfg.PresenceLabel) == "" {
+func configPresenceActive(cfg Config) bool {
+	if strings.TrimSpace(cfg.PresenceLabel) == "" {
 		return false
 	}
-	return !e.cfg.Headless || e.cfg.forcePresenceForTest
+	return !cfg.Headless || cfg.forcePresenceForTest
 }
 
-func (e *Engine) presenceSettings() (label, color string, active bool) {
-	if !e.presenceActive() {
+func configPresenceSettings(cfg Config) (label, color string, active bool) {
+	if !configPresenceActive(cfg) {
 		return "", "", false
 	}
-	label = strings.TrimSpace(e.cfg.PresenceLabel)
-	color = strings.TrimSpace(e.cfg.PresenceColor)
+	label = strings.TrimSpace(cfg.PresenceLabel)
+	color = strings.TrimSpace(cfg.PresenceColor)
 	if color == "" {
 		color = defaultPresenceColor
 	}
 	return label, color, true
+}
+
+func (e *Engine) presenceActive() bool {
+	return configPresenceActive(e.cfg)
+}
+
+func (e *Engine) presenceSettings() (label, color string, active bool) {
+	return configPresenceSettings(e.cfg)
 }
 
 func (e *Engine) installTabPresence(opCtx context.Context, ts *tabSession) {

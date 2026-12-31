@@ -65,13 +65,45 @@ func splitNonEmptyLines(s string) []string {
 func resolveAttachEndpoint(ctx context.Context, cfg Config) (string, error) {
 	ep := strings.TrimSpace(cfg.CDPEndpoint)
 	if ep == "" {
-		profileDir := strings.TrimSpace(cfg.UserDataDir)
+		profileDir := strings.TrimSpace(cfg.AttachUserDataDir)
+		if profileDir == "" {
+			profileDir = strings.TrimSpace(cfg.UserDataDir)
+		}
 		if profileDir == "" {
 			profileDir = defaultChromeUserDataDir()
 		}
 		return ReadDevToolsEndpoint(profileDir)
 	}
 
+	return resolveExplicitCDPEndpoint(ctx, ep)
+}
+
+func resolveAutoAttachEndpoint(ctx context.Context, cfg Config) (string, error) {
+	if ep := strings.TrimSpace(cfg.CDPEndpoint); ep != "" {
+		return resolveExplicitCDPEndpoint(ctx, ep)
+	}
+	candidates := []string{
+		strings.TrimSpace(cfg.AttachUserDataDir),
+		strings.TrimSpace(cfg.UserDataDir),
+		defaultChromeUserDataDir(),
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	for _, dir := range candidates {
+		if dir == "" {
+			continue
+		}
+		if _, dup := seen[dir]; dup {
+			continue
+		}
+		seen[dir] = struct{}{}
+		if wsURL, err := ReadDevToolsEndpoint(dir); err == nil {
+			return wsURL, nil
+		}
+	}
+	return "", errors.New("browser: no active DevToolsActivePort found")
+}
+
+func resolveExplicitCDPEndpoint(ctx context.Context, ep string) (string, error) {
 	parsed, err := url.Parse(ep)
 	if err != nil {
 		return "", fmt.Errorf("browser: invalid CDP endpoint %q: %w", ep, err)

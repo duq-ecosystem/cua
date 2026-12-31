@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	browserModeAuto    = "auto"
 	browserModeManaged = "managed"
 	browserModeAttach  = "attach"
 )
@@ -135,9 +136,9 @@ func parseFlags(args []string) (cliConfig, error) {
 	}
 
 	switch cfg.browserMode {
-	case browserModeManaged, browserModeAttach:
+	case browserModeAuto, browserModeManaged, browserModeAttach:
 	default:
-		return cliConfig{}, fmt.Errorf("invalid --browser-mode %q: must be %q or %q", cfg.browserMode, browserModeManaged, browserModeAttach)
+		return cliConfig{}, fmt.Errorf("invalid --browser-mode %q: must be %q, %q, or %q", cfg.browserMode, browserModeAuto, browserModeManaged, browserModeAttach)
 	}
 	return cfg, nil
 }
