@@ -108,6 +108,13 @@ func (d *stubDesktop) FocusWindow(_ context.Context, id string) error {
 	return d.focusErr
 }
 
+func (d *stubDesktop) CloseWindow(_ context.Context, id string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "close:"+id)
+	return nil
+}
+
 func (d *stubDesktop) Snapshot(_ context.Context, opts cuamcp.DesktopSnapshotOptions) (cua.Snapshot, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -699,5 +706,13 @@ func TestSegregatedActionSchemasAndScreenActRejectsBrowserOnlyKinds(t *testing.T
 	}
 	if len(desktop.calls) != 0 {
 		t.Fatalf("expected zero FocusWindow/Act calls on invalid screen_act kinds, got %v", desktop.calls)
+	}
+
+	closeRes := callTool(t, cs, "screen_windows", map[string]any{
+		"action":    "close",
+		"window_id": "0x200",
+	})
+	if closeRes.IsError || !slices.Equal(desktop.calls, []string{"close:0x200"}) {
+		t.Fatalf("screen_windows(action=close) failed: isErr=%v calls=%v", closeRes.IsError, desktop.calls)
 	}
 }

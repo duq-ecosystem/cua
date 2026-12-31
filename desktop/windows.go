@@ -39,6 +39,7 @@ var (
 	procGetWindowTextW                = user32DLL.NewProc("GetWindowTextW")
 	procGetWindowRect                 = user32DLL.NewProc("GetWindowRect")
 	procGetWindowThreadProcessId      = user32DLL.NewProc("GetWindowThreadProcessId")
+	procPostMessageW                  = user32DLL.NewProc("PostMessageW")
 
 	procOpenProcess                = kernel32DLL.NewProc("OpenProcess")
 	procQueryFullProcessImageNameW = kernel32DLL.NewProc("QueryFullProcessImageNameW")
@@ -54,6 +55,7 @@ const (
 	smCYVirtualScreen = 79
 
 	swRestore               = 9
+	wmClose                 = 0x0010
 	monitorDefaultToNearest = 2
 	processQueryLimitedInfo = 0x1000
 )
@@ -275,6 +277,25 @@ func (b *windowsBackend) FocusWindow(ctx context.Context, id string) error {
 	stillValid, _, _ := procIsWindow.Call(hwnd)
 	if stillValid == 0 {
 		return fmt.Errorf("cua/desktop: window %q does not exist", id)
+	}
+	return nil
+}
+
+func (b *windowsBackend) CloseWindow(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	hwnd, err := parseWin32HWND(id)
+	if err != nil {
+		return err
+	}
+	valid, _, _ := procIsWindow.Call(hwnd)
+	if valid == 0 {
+		return fmt.Errorf("cua/desktop: window %q does not exist", id)
+	}
+	posted, _, callErr := procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	if posted == 0 {
+		return fmt.Errorf("cua/desktop: PostMessageW(WM_CLOSE) for %q failed: %w", id, callErr)
 	}
 	return nil
 }

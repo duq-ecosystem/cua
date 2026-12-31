@@ -159,6 +159,8 @@ type DesktopBackend interface {
 	Windows(ctx context.Context) ([]Window, error)
 	// FocusWindow raises and focuses the window identified by id.
 	FocusWindow(ctx context.Context, id string) error
+	// CloseWindow requests graceful window closure for the window identified by id.
+	CloseWindow(ctx context.Context, id string) error
 	// Snapshot captures the structural and optional visual state of the desktop or a window.
 	Snapshot(ctx context.Context, opts DesktopSnapshotOptions) (cua.Snapshot, error)
 	// Act executes a batch of universal desktop GUI actions against snapshotID and returns the refreshed state.
@@ -296,22 +298,26 @@ func registerBrowserTools(server *sdk.Server, backend BrowserBackend) {
 func registerDesktopTools(server *sdk.Server, backend DesktopBackend) {
 	server.AddTool(&sdk.Tool{
 		Name:        "screen_windows",
-		Description: "List open desktop windows, optionally focusing a window first.",
+		Description: "List open desktop windows, optionally focusing or closing a window first.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type":        "string",
-					"enum":        []string{"list", "focus"},
+					"enum":        []string{"list", "focus", "close"},
 					"description": "Window operation to perform (defaults to list).",
 				},
 				"focus_id": map[string]any{
 					"type":        "string",
 					"description": "Window identifier to focus before listing windows.",
 				},
+				"close_id": map[string]any{
+					"type":        "string",
+					"description": "Window identifier to close gracefully before listing windows.",
+				},
 				"window_id": map[string]any{
 					"type":        "string",
-					"description": "Alias for focus_id when action is focus.",
+					"description": "Alias for focus_id or close_id when action is focus or close.",
 				},
 			},
 			"additionalProperties": false,
@@ -593,6 +599,7 @@ func handleBrowserAct(backend BrowserBackend) sdk.ToolHandler {
 type screenWindowsArgs struct {
 	Action   string `json:"action"`
 	FocusID  string `json:"focus_id"`
+	CloseID  string `json:"close_id"`
 	WindowID string `json:"window_id"`
 }
 
@@ -605,8 +612,12 @@ func handleScreenWindows(backend DesktopBackend) sdk.ToolHandler {
 
 		action := strings.TrimSpace(args.Action)
 		focusID := strings.TrimSpace(args.FocusID)
+		closeID := strings.TrimSpace(args.CloseID)
 		if focusID == "" && action == "focus" {
 			focusID = strings.TrimSpace(args.WindowID)
+		}
+		if closeID == "" && action == "close" {
+			closeID = strings.TrimSpace(args.WindowID)
 		}
 
 		switch action {
@@ -615,10 +626,19 @@ func handleScreenWindows(backend DesktopBackend) sdk.ToolHandler {
 			if focusID == "" {
 				return errorResult(fmt.Errorf("screen_windows: focus_id or window_id is required when action is focus")), nil
 			}
+		case "close":
+			if closeID == "" {
+				return errorResult(fmt.Errorf("screen_windows: close_id or window_id is required when action is close")), nil
+			}
 		default:
 			return errorResult(fmt.Errorf("screen_windows: unknown action %q", action)), nil
 		}
 
+		if closeID != "" {
+			if err := backend.CloseWindow(ctx, closeID); err != nil {
+				return errorResult(err), nil
+			}
+		}
 		if focusID != "" {
 			if err := backend.FocusWindow(ctx, focusID); err != nil {
 				return errorResult(err), nil

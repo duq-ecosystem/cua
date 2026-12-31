@@ -109,6 +109,10 @@ type linuxX11Backend struct {
 	atomNetClientList            xproto.Atom
 	atomNetClientListStacking    xproto.Atom
 	atomNetActiveWindow          xproto.Atom
+	atomNetCloseWindow           xproto.Atom
+	atomNetSupportingWMCheck     xproto.Atom
+	atomWMProtocols              xproto.Atom
+	atomWMDeleteWindow           xproto.Atom
 	atomNetWMName                xproto.Atom
 	atomNetWMPID                 xproto.Atom
 	atomGTKFrameExtents          xproto.Atom
@@ -179,6 +183,10 @@ func initX11BackendConn(conn *xgb.Conn) (*linuxX11Backend, error) {
 		{"_NET_CLIENT_LIST", &b.atomNetClientList},
 		{"_NET_CLIENT_LIST_STACKING", &b.atomNetClientListStacking},
 		{"_NET_ACTIVE_WINDOW", &b.atomNetActiveWindow},
+		{"_NET_CLOSE_WINDOW", &b.atomNetCloseWindow},
+		{"_NET_SUPPORTING_WM_CHECK", &b.atomNetSupportingWMCheck},
+		{"WM_PROTOCOLS", &b.atomWMProtocols},
+		{"WM_DELETE_WINDOW", &b.atomWMDeleteWindow},
 		{"_NET_WM_NAME", &b.atomNetWMName},
 		{"_NET_WM_PID", &b.atomNetWMPID},
 		{"_GTK_FRAME_EXTENTS", &b.atomGTKFrameExtents},
@@ -756,6 +764,63 @@ func (b *linuxX11Backend) FocusWindow(ctx context.Context, id string) error {
 	return waitFocusLanded(ctx, x11FocusWaitTimeout, x11FocusPollInterval, func() bool {
 		return b.hasFocusLanded(win)
 	})
+}
+
+func (b *linuxX11Backend) CloseWindow(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	win, err := parseX11WindowID(id)
+	if err != nil {
+		return err
+	}
+	if _, err := xproto.GetWindowAttributes(b.conn, win).Reply(); err != nil {
+		return fmt.Errorf("cua/desktop: X11 window %s unavailable: %w", id, err)
+	}
+
+	switch {
+	case b.hasEWMHWindowManager() && b.atomNetCloseWindow != 0:
+		ev := xproto.ClientMessageEvent{
+			Format: 32,
+			Window: win,
+			Type:   b.atomNetCloseWindow,
+			Data:   xproto.ClientMessageDataUnionData32New([]uint32{xproto.TimeCurrentTime, 2, 0, 0, 0}),
+		}
+		_ = xproto.SendEvent(
+			b.conn,
+			false,
+			b.screen.Root,
+			xproto.EventMaskSubstructureRedirect|xproto.EventMaskSubstructureNotify,
+			string(ev.Bytes()),
+		)
+	case b.supportsWMDeleteWindow(win):
+		ev := xproto.ClientMessageEvent{
+			Format: 32,
+			Window: win,
+			Type:   b.atomWMProtocols,
+			Data:   xproto.ClientMessageDataUnionData32New([]uint32{uint32(b.atomWMDeleteWindow), xproto.TimeCurrentTime, 0, 0, 0}),
+		}
+		_ = xproto.SendEvent(b.conn, false, win, xproto.EventMaskNoEvent, string(ev.Bytes()))
+	default:
+		_ = xproto.DestroyWindow(b.conn, win)
+	}
+	b.conn.Sync()
+	return nil
+}
+
+func (b *linuxX11Backend) hasEWMHWindowManager() bool {
+	if b.atomNetSupportingWMCheck == 0 {
+		return false
+	}
+	data, ok := b.getProperty(b.screen.Root, b.atomNetSupportingWMCheck, xproto.AtomWindow)
+	return ok && len(data) >= 4 && binary.LittleEndian.Uint32(data[:4]) != 0
+}
+
+func (b *linuxX11Backend) supportsWMDeleteWindow(win xproto.Window) bool {
+	if b.atomWMProtocols == 0 || b.atomWMDeleteWindow == 0 {
+		return false
+	}
+	return slices.Contains(b.getAtomList(win, b.atomWMProtocols), b.atomWMDeleteWindow)
 }
 
 func waitFocusLanded(ctx context.Context, timeout, interval time.Duration, landed func() bool) error {

@@ -47,6 +47,10 @@ func (m *mockDesktopDriver) FocusWindow(_ context.Context, id string) error {
 	return nil
 }
 
+func (m *mockDesktopDriver) CloseWindow(_ context.Context, _ string) error {
+	return nil
+}
+
 func (m *mockDesktopDriver) Snapshot(_ context.Context, opts desktop.SnapshotOptions) (cua.Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

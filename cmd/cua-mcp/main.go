@@ -277,6 +277,14 @@ func (b *lazyDesktopBackend) FocusWindow(ctx context.Context, id string) error {
 	return drv.FocusWindow(ctx, id)
 }
 
+func (b *lazyDesktopBackend) CloseWindow(ctx context.Context, id string) error {
+	drv, err := b.getDriver()
+	if err != nil {
+		return err
+	}
+	return drv.CloseWindow(ctx, id)
+}
+
 func (b *lazyDesktopBackend) Snapshot(ctx context.Context, opts cuamcp.DesktopSnapshotOptions) (cua.Snapshot, error) {
 	drv, err := b.getDriver()
 	if err != nil {

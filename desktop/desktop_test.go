@@ -82,6 +82,18 @@ func (b *fakePlatformBackend) FocusWindow(_ context.Context, id string) error {
 	return nil
 }
 
+func (b *fakePlatformBackend) CloseWindow(_ context.Context, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, w := range b.windows {
+		if w.ID == id {
+			b.windows = append(b.windows[:i], b.windows[i+1:]...)
+			return nil
+		}
+	}
+	return errors.New("window not found: " + id)
+}
+
 func (b *fakePlatformBackend) Elements(_ context.Context, _ string) ([]rawElement, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1168,4 +1180,26 @@ func TestActWaitFixedDurationAndRealTimeTakeoverInterrupts(t *testing.T) {
 			t.Fatal("expected fresh snapshot after final-step interrupt")
 		}
 	})
+}
+
+func TestDriverCloseWindow(t *testing.T) {
+	t.Parallel()
+	backend := &fakePlatformBackend{
+		windows: []Window{
+			{ID: "0x100", Title: "Editor"},
+			{ID: "0x200", Title: "Calculator"},
+		},
+	}
+	drv := newDriver(backend)
+
+	if err := drv.CloseWindow(context.Background(), "0x200"); err != nil {
+		t.Fatalf("CloseWindow(0x200) error = %v", err)
+	}
+	wins, err := drv.Windows(context.Background())
+	if err != nil || len(wins) != 1 || wins[0].ID != "0x100" {
+		t.Fatalf("Windows() after CloseWindow = %+v, err=%v", wins, err)
+	}
+	if err := drv.CloseWindow(context.Background(), "0x999"); err == nil {
+		t.Fatal("expected error closing unknown window")
+	}
 }

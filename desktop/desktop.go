@@ -97,6 +97,7 @@ type SnapshotOptions struct {
 type Driver interface {
 	Windows(ctx context.Context) ([]Window, error)
 	FocusWindow(ctx context.Context, id string) error
+	CloseWindow(ctx context.Context, id string) error
 	Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapshot, error)
 	Act(ctx context.Context, snapshotID string, steps []cua.Action, vision bool, hooks cua.Hooks) (cua.ActResult, error)
 	CursorPos() (x, y int, ok bool)
@@ -279,6 +280,7 @@ type rawElement struct {
 type platformBackend interface {
 	Windows(ctx context.Context) ([]Window, error)
 	FocusWindow(ctx context.Context, id string) error
+	CloseWindow(ctx context.Context, id string) error
 	Elements(ctx context.Context, windowID string) ([]rawElement, error)
 	CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (img image.Image, originX, originY int, err error)
 	MoveMouse(ctx context.Context, x, y int) error
@@ -351,6 +353,10 @@ func (d *driver) Windows(ctx context.Context) ([]Window, error) {
 
 func (d *driver) FocusWindow(ctx context.Context, id string) error {
 	return d.backend.FocusWindow(ctx, id)
+}
+
+func (d *driver) CloseWindow(ctx context.Context, id string) error {
+	return d.backend.CloseWindow(ctx, id)
 }
 
 func (d *driver) CursorPos() (int, int, bool) {

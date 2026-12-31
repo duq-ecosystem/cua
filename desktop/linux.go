@@ -51,6 +51,7 @@ const (
 type linuxDisplayBackend interface {
 	Windows(ctx context.Context) ([]Window, error)
 	FocusWindow(ctx context.Context, id string) error
+	CloseWindow(ctx context.Context, id string) error
 	CaptureImage(ctx context.Context, crop *cua.Rect, windowID string) (img image.Image, originX, originY int, err error)
 	MoveMouse(ctx context.Context, x, y int) error
 	ClickMouse(ctx context.Context, x, y int, button mouseButton, count int) error
@@ -144,6 +145,10 @@ func (b *linuxBackend) Windows(ctx context.Context) ([]Window, error) {
 
 func (b *linuxBackend) FocusWindow(ctx context.Context, id string) error {
 	return b.display.FocusWindow(ctx, id)
+}
+
+func (b *linuxBackend) CloseWindow(ctx context.Context, id string) error {
+	return b.display.CloseWindow(ctx, id)
 }
 
 type linuxLayeredDisplay interface {

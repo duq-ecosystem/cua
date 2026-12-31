@@ -116,6 +116,13 @@ func (b *linuxWaylandBackend) FocusWindow(ctx context.Context, id string) error 
 	return b.atspi.focusWindow(ctx, id)
 }
 
+func (b *linuxWaylandBackend) CloseWindow(ctx context.Context, id string) error {
+	if err := b.FocusWindow(ctx, id); err != nil {
+		return err
+	}
+	return b.PressKey(ctx, "Alt+F4")
+}
+
 func (b *linuxWaylandBackend) CaptureImage(ctx context.Context, crop *cua.Rect, _ string) (image.Image, int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, 0, err
