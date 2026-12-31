@@ -6,9 +6,41 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/duq-ecosystem/cua)](https://goreportcard.com/report/github.com/duq-ecosystem/cua)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Pure-Go (`CGO_ENABLED=0`) library and standalone MCP server (`cua-mcp`) for browser and desktop computer-use automation. It gives AI agents direct, unrestricted control over web browsers and native OS GUIs without Playwright, Node.js, Python, or a C toolchain.
+Pure-Go (`CGO_ENABLED=0`) library and standalone MCP server (`cua-mcp`) for browser and desktop computer-use automation. It gives AI agents direct, unrestricted control over live web browsers and native OS GUIs without Playwright, Node.js, Python, or a C toolchain.
 
-Both backends share one three-primitive contract — **List** (`Tabs` / `Windows`), **Snapshot** (pruned accessibility tree `@e1..@eN` plus optional Set-of-Marks JPEG), and **Act** (batched steps with stale-ref checks, event-driven settle, and human-takeover hooks). The browser engine speaks Chromium DevTools Protocol (managed Chromium or attached to a live signed-in Chrome 144+ profile via `DevToolsActivePort`). The desktop engine drives Linux X11 (`xgb`/`XTEST`), Linux Wayland (`org.freedesktop.portal.Screenshot` and `RemoteDesktop` with persisted `restore_token`), Linux `AT-SPI2` over D-Bus, and Windows COM `IUIAutomation` with per-monitor DPI-aware GDI `BitBlt` and `SendInput`.
+Both backends share one three-primitive contract — **List** (`Tabs` / `Windows`), **Snapshot** (pruned accessibility tree `@e1..@eN` plus optional Set-of-Marks JPEG), and **Act** (batched steps with stale-ref checks, event-driven settle, and human-takeover hooks):
+
+- **`cua/browser`** speaks Chrome DevTools Protocol across three modes (`ModeAuto`, `ModeAttach`, `ModeManaged`), including an embedded **Manifest V3 Chrome Extension** (`chrome.debugger` CDP 1.3 WebSocket relay + Native Messaging host helper) that operates directly inside the user's already-open Chrome/Brave/Edge window inside an isolated `chrome.tabGroups` tab group without touching personal tabs, detaching `chrome.debugger` and presence overlays cleanly on `EndSession`.
+- **`cua/desktop`** drives Linux X11 (`xgb`/`XTEST` with XKB group switching, KOI8-R Cyrillic keysym translation, Latin Group 0 accelerator resolution, and EWMH `_NET_CLOSE_WINDOW`), Linux Wayland (`org.freedesktop.portal.Screenshot` and `RemoteDesktop` with persisted `restore_token`), Linux `AT-SPI2` over D-Bus (including on-demand lazy Chromium/Electron `WebContents` wake without launching `orca`), and Windows COM `IUIAutomation` with per-monitor DPI-aware GDI `BitBlt`, `SendInput`, `WM_CLOSE`, and a two-phase kinematic `CursorDriftGuard`.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    agent["AI Agent / MCP Client"] <-->|"MCP stdio (cua-mcp) or Go API"| mcp["cua/mcp &amp; Core Contract (cua.go)<br/>List (Tabs / Windows) · Snapshot (@e1..@eN + SoM JPEG) · Act (batched steps + Hooks)"]
+
+    mcp --> br["cua/browser (ModeAuto 3-tier resolution)"]
+    mcp --> dk["cua/desktop (Open / OpenWithConfig + 2-phase CursorDriftGuard)"]
+
+    subgraph browser_tiers ["Browser Backends (CDP 1.3)"]
+        ext["1. ExtensionBridge + Embedded MV3 Extension<br/>chrome.tabGroups isolation · Native Messaging discovery · clean EndSession detach"]
+        att["2. ModeAttach<br/>Chrome 144+ DevToolsActivePort or explicit ws:// / http:// CDP endpoint"]
+        mng["3. ModeManaged<br/>Headless or headed Chromium process with isolated profile"]
+    end
+
+    subgraph desktop_backends ["Native OS Desktop Backends (CGO_ENABLED=0)"]
+        lx["Linux X11 + AT-SPI2<br/>xgb/XTEST · XKB bilingual layout switch · GTK4/Electron AXTree · EWMH CloseWindow"]
+        lw["Linux Wayland + AT-SPI2<br/>xdg-desktop-portal Screenshot &amp; RemoteDesktop (restore_token)"]
+        wn["Windows 10/11<br/>COM IUIAutomation · Per-Monitor DPI v2 GDI BitBlt · SendInput · WM_CLOSE"]
+    end
+
+    br --> ext
+    br --> att
+    br --> mng
+    dk --> lx
+    dk --> lw
+    dk --> wn
+```
 
 ## Set-of-Marks output
 
@@ -43,16 +75,18 @@ snapshot=s1 title="Relay — Production Services" url=http://127.0.0.1:46593/ser
 | Concern | Typical browser/GUI stack | `cua` |
 |---|---|---|
 | Context cost | Raw DOM dumps or full-res PNGs on every step | Pruned `@e1..@eN` AXTree; opt-in Set-of-Marks JPEG capped at `<=1280px` |
+| Live user browser | Spawns a second unauthenticated browser window | Embedded MV3 extension + `ExtensionBridge` works in the user's open Chrome inside a dedicated `chrome.tabGroups` tab group (`ModeAuto`) |
 | Round trips | One tool call per click/fill/key | Local action batches (`Act`) in a single call with refreshed post-action snapshot |
 | SPA re-renders | Blindly clicks stale coordinates or wrong node | Verifies `BackendNodeID` connectivity/bounds (browser) or `Verify` hook (desktop) before each step; returns a fresh snapshot on failure |
-| Synchronization | Fixed `sleep(2000)` guesses | Event-driven `wait_settle`: `MutationObserver` + CDP network/lifecycle events in browser, `AT-SPI2`/window-digest probing on desktop (no `time.Sleep` in production code, lint-enforced) |
-| Shared control | Agent fights the user for the mouse | `Hooks{OnStep, OnPause, ShouldInterrupt}` plus automatic 2-phase desktop `CursorDriftGuard` (48 px micro-jitter filter, 1.5s soft-pause auto-resume, instant click takeover) |
+| Synchronization | Fixed `sleep(2000)` guesses | Event-driven `wait_settle`: `MutationObserver` + tracked `fetch` + CDP lifecycle events in browser, `AT-SPI2`/window-digest probing on desktop (zero `time.Sleep` in production code, lint-enforced) |
+| Shared control | Agent fights the user for the mouse | `Hooks{OnStep, OnPause, ShouldInterrupt}` plus 2-phase kinematic `CursorDriftGuard` (`48 px` micro-jitter filter, `1.5s` soft-pause auto-resume, instant click or sustained-motion takeover) |
+| Bilingual keyboards | Drops non-Latin chars or misfires `Ctrl+,` on `ru` layout | Native XKB group switching (`X_kbLatchLockState`) + KOI8-R Cyrillic keysym mapping in `TypeText`, and Latin Group 0 chord resolution for `Ctrl`/`Alt`/`Super` shortcuts |
 | Packaging | Node/Python runtime, browser SDK, C bindings | Single `CGO_ENABLED=0` static binary (`linux/amd64`, `linux/arm64`, `windows/amd64`) |
 | Site restrictions | Built-in domain allow/blocklists or guardrails | None — zero URL blocklists or content filtering |
 
 ## Quickstart 1: Standalone MCP server (`cua-mcp`)
 
-Install the binary (requires Go `1.27.5+` matching `go.mod`):
+Install the binary (requires Go matching `go.mod`):
 
 ```bash
 CGO_ENABLED=0 go install github.com/duq-ecosystem/cua/cmd/cua-mcp@latest
@@ -67,7 +101,7 @@ With neither `--browser` nor `--desktop` passed, both toolsets are enabled and m
 | `--browser` | `true` | Enable `browser_*` MCP tools (`--browser=false` to disable) |
 | `--desktop` | `true` | Enable `screen_*` MCP desktop tools (`--desktop=false` to disable) |
 | `--headless` | `true` | Run managed Chromium headless (`--headless=false` for a visible window) |
-| `--browser-mode` | `"managed"` | `"managed"` (launch Chromium) or `"attach"` (connect to a running Chrome) |
+| `--browser-mode` | `"managed"` | `"auto"` (extension bridge -> CDP attach -> managed), `"managed"`, or `"attach"` |
 | `--cdp-endpoint` | `""` | Explicit CDP `ws://`, `wss://`, `http://`, or `https://` endpoint for attach mode |
 | `--user-data-dir` | `""` | Persistent Chrome profile directory (managed profile or `DevToolsActivePort` lookup) |
 | `--state-dir` | `""` | Directory for desktop backend state such as `wayland_restore_token` (defaults to `<UserConfigDir>/cua`) |
@@ -98,7 +132,7 @@ With neither `--browser` nor `--desktop` passed, both toolsets are enabled and m
   "mcpServers": {
     "cua": {
       "command": "cua-mcp",
-      "args": ["--headless=false"]
+      "args": ["--browser-mode", "auto", "--headless=false"]
     }
   }
 }
@@ -134,11 +168,10 @@ args = ["--browser-mode", "managed", "--desktop=false"]
 ```
 </details>
 
-### Attach to a signed-in Chrome 144+ session
+### Live open Chrome integration: MV3 Extension Bridge or Chrome 144+ `DevToolsActivePort`
 
-1. Open `chrome://inspect/#remote-debugging` in Chrome 144+ and turn on remote debugging so Chrome writes `<user-data-dir>/DevToolsActivePort`.
-2. Start `cua-mcp --browser-mode attach --user-data-dir /path/to/chrome-profile` (if omitted, `cua` checks the OS default Chrome profile directory).
-3. To target a classic debug port instead, launch Chrome with `--remote-debugging-port=9222` and pass `--cdp-endpoint http://127.0.0.1:9222`.
+1. **Embedded MV3 Extension Bridge (`ModeAuto`)**: Call `browser.UnpackExtension(dir, opts)` + `browser.RegisterNativeHost(opts)` and start `browser.NewExtensionBridge(bridgeCfg)` alongside a Native Messaging stdio proxy (`browser.RunNativeMessagingProxy`). With the unpacked extension loaded once in Chrome/Brave/Edge, `cua` operates directly inside the user's open browser window inside a dedicated `chrome.tabGroups` tab group (`TabGroupTitle`, `TabGroupColor`), never exposing or closing ungrouped personal tabs, and cleanly detaches `chrome.debugger` on `eng.EndSession(ctx)`.
+2. **Chrome 144+ `DevToolsActivePort` (`ModeAttach`)**: Open `chrome://inspect/#remote-debugging` in Chrome 144+ to enable `<user-data-dir>/DevToolsActivePort`, or launch Chrome with `--remote-debugging-port=9222` and pass `--cdp-endpoint http://127.0.0.1:9222`.
 
 ### Exposed MCP tools
 
@@ -151,15 +184,15 @@ args = ["--browser-mode", "managed", "--desktop=false"]
 | `screen_snapshot` | Capture native AXTree and optional cropped/marked JPEG | `window_id`, `vision`, `marks`, `crop` (`{x,y,w,h}`), `max_edge` |
 | `screen_act` | Execute desktop mouse/keyboard batch with drift guard | `window_id`, `snapshot_id`, `steps` (alias `actions`), `vision` |
 
-Supported `kind` values in `steps`: `click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press`, `select`, `scroll`, `drag`, `wait_settle` (11 universal GUI primitives on both `browser_act` and `screen_act`), plus `navigate` and `eval_js` on `browser_act`.
+Supported `kind` values in `steps`: `click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press`, `select`, `scroll`, `drag` (supports `to_ref` or `to_x`/`to_y`), `wait` / `wait_settle` on both `browser_act` and `screen_act`, plus `navigate` and `eval_js` on `browser_act`.
 
 ## Quickstart 2: Go library
 
 ```bash
-go get github.com/duq-ecosystem/cua
+go get github.com/duq-ecosystem/cua@v0.4.5
 ```
 
-### Browser with human-takeover hooks
+### Browser (`ModeAuto` / `ModeManaged` / `ModeAttach`)
 
 ```go
 package main
@@ -178,14 +211,12 @@ func main() {
 	ctx := context.Background()
 
 	eng := browser.New(browser.Config{
-		Mode:     browser.ModeManaged,
-		Headless: true,
+		Mode:          browser.ModeAuto,
+		Headless:      false,
+		PresenceLabel: "Agent",
+		PresenceColor: "#FACC15",
 	})
 	defer func() { _ = eng.Close() }()
-
-	// Or attach to an existing signed-in Chrome 144+ session:
-	// wsURL, err := browser.ReadDevToolsEndpoint("/path/to/chrome-profile")
-	// eng := browser.New(browser.Config{Mode: browser.ModeAttach, CDPEndpoint: wsURL})
 
 	tab, err := eng.OpenTab(ctx, "https://example.com")
 	if err != nil {
@@ -205,7 +236,7 @@ func main() {
 
 	var paused atomic.Bool
 	res, err := eng.Act(ctx, tab.ID, snap.ID, []browser.Action{
-		{Kind: browser.ActFill, Ref: "e1", Text: "v2.14.4-rc1"},
+		{Kind: browser.ActFill, Ref: "e1", Text: "v0.4.5"},
 		{Kind: browser.ActClick, Ref: "e2"},
 		{Kind: browser.ActWaitSettle, TimeoutMs: 1500},
 	}, true, browser.Hooks{
@@ -222,13 +253,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Release chrome.debugger banner and in-page presence frame on tabs left open for the user:
+	_ = eng.EndSession(ctx)
 	fmt.Printf("completed=%d interrupted=%v\n", res.Completed, res.Interrupted)
 }
 ```
 
 ### Desktop and standalone `RenderMarks`
 
-`desktop.Open` automatically seeds a `CursorDriftGuard` (`DefaultDriftThresholdPx = 12`) inside `Act` and wraps caller hooks, aborting the batch if the physical cursor moves past the threshold between steps:
+`desktop.Open` seeds a two-phase kinematic `CursorDriftGuard` inside `Act`: micro-jitters (`<= 48 px` without mouse buttons) are ignored, non-click movement triggers a `1.5s` `Soft Pause` (`Hooks.OnPause`) that auto-resumes once the cursor settles, and any physical mouse click or sustained `> 4.5s` movement triggers immediate `Hard Takeover`:
 
 ```go
 drv, err := desktop.Open("", nil)
@@ -243,18 +276,18 @@ if err != nil {
 }
 snap, err := drv.Snapshot(ctx, desktop.SnapshotOptions{
 	WindowID: wins[0].ID,
-	Vision:   true,
-	Marks:    true,
-	MaxEdge:  desktop.DefaultMaxEdge,
+	Vision:   false, // fast AT-SPI2 / UIA element tree without screenshot overhead
 })
 if err != nil {
 	log.Fatal(err)
 }
 res, err := drv.Act(ctx, snap.ID, []cua.Action{
-	{Kind: cua.ActClick, Ref: "e1"},
-	{Kind: cua.ActType, Text: "hello"},
+	{Kind: cua.ActPress, Key: "Control+comma"},
 	{Kind: cua.ActWaitSettle, TimeoutMs: 500},
-}, true, cua.Hooks{})
+}, false, cua.Hooks{})
+_ = res
+// Cleanly request native window close (EWMH _NET_CLOSE_WINDOW / Win32 WM_CLOSE):
+// _ = drv.CloseWindow(ctx, wins[0].ID)
 ```
 
 To annotate any `image.Image` directly:
@@ -263,33 +296,27 @@ To annotate any `image.Image` directly:
 jpegBytes, w, h, err := cua.RenderMarks(img, snap.Elements, 1280, 80)
 ```
 
-To embed the MCP tools in an existing Go process, pass `cuamcp.BrowserBackend` and/or `cuamcp.DesktopBackend` implementations into `cuamcp.NewServer(cuamcp.Config{...})` (see `cmd/cua-mcp/browser.go` and `cmd/cua-mcp/main.go` for the thin adapters over `cua/browser` and `cua/desktop`).
+To embed the MCP tools in an existing Go process, pass `cuamcp.BrowserBackend` and/or `cuamcp.DesktopBackend` implementations into `cuamcp.NewServer(cuamcp.Config{...})`.
 
 ## Package layout
 
 | Path | Contents |
 |---|---|
 | `cua.go`, `som.go`, `font5x7.go` | Universal GUI primitives (`Rect`, `Element`, `Snapshot`, `Action`, `ActResult`, `Hooks`), `Snapshot.Text()`, and pure-Go `RenderMarks` renderer |
-| `browser/` | Chromium CDP engine (`ModeManaged`, `ModeAttach`), browser actions (`ActNavigate`, `ActEvalJS`), `DevToolsActivePort` discovery, AXTree pruning, event-driven `waitSettle` |
-| `desktop/` | Platform desktop drivers (`Open`, `OpenWithConfig`), `CursorDriftGuard`, Linux X11/Wayland/`AT-SPI2`, Windows COM `IUIAutomation`/GDI/`SendInput` |
-| `mcp/` | Transport-agnostic MCP server (`NewServer`) registering `browser_*` and `screen_*` tools |
+| `browser/` | Chromium CDP engine (`ModeAuto`, `ModeManaged`, `ModeAttach`), embedded MV3 Chrome extension (`browser/extension/`), `ExtensionBridge` & Native Messaging helpers, `EndSession`, closed-Shadow-DOM presence overlay, AXTree pruning, event-driven `waitSettle` |
+| `desktop/` | Platform desktop drivers (`Open`, `OpenWithConfig`, `CloseWindow`), 2-phase `CursorDriftGuard`, Linux X11 (XKB bilingual `TypeText` & Latin Group 0 chords)/Wayland/`AT-SPI2` (GTK4 & lazy Electron wake), Windows COM `IUIAutomation`/GDI/`SendInput` |
+| `mcp/` | Transport-agnostic MCP server (`NewServer`, `0.4.5`) registering `browser_*` and `screen_*` tools |
 | `cmd/cua-mcp/` | Standalone stdio MCP binary wiring `cua/browser`, lazy `cua/desktop`, and `cua/mcp` |
 
 ## OS and backend matrix
 
 | Target | Build (`CGO_ENABLED=0`) | Accessibility tree | Screen capture | Input injection |
 |---|---|---|---|---|
-| Browser (any OS with Chrome/Chromium) | Yes | CDP `Accessibility` + DOM pruning | CDP screenshot + `RenderMarks` | CDP `Input` / `DOM` / `Runtime` |
-| Linux X11 (`linux/amd64`, `linux/arm64`) | Yes | `AT-SPI2` (`org.a11y.Bus`) | `xgb` (`GetImage`) | `xgb`/`xtest` (`XTEST`) |
+| Browser (Chrome / Chromium / Brave / Edge) | Yes | CDP `Accessibility` + DOM pruning | CDP screenshot + `RenderMarks` | CDP `Input` / `DOM` / `Runtime` (`ModeAuto` MV3 tab group, `ModeAttach`, `ModeManaged`) |
+| Linux X11 (`linux/amd64`, `linux/arm64`) | Yes | `AT-SPI2` (`org.a11y.Bus`, GTK3/GTK4/Electron) | `xgb` (`GetImage`) | `xgb`/`xtest` (`XTEST` + XKB layout switch) |
 | Linux Wayland (`linux/amd64`, `linux/arm64`) | Yes | `AT-SPI2` (`org.a11y.Bus`) | `org.freedesktop.portal.Screenshot` | `org.freedesktop.portal.RemoteDesktop` |
 | Windows 10/11 (`windows/amd64`) | Yes | COM `IUIAutomation` (`ole32`/`oleaut32`) | Per-monitor DPI-aware GDI `BitBlt` | Win32 `SendInput` |
 | Other OS (e.g. macOS) | Yes | `desktop.Open` returns `ErrNoDisplay` | `desktop.Open` returns `ErrNoDisplay` | `desktop.Open` returns `ErrNoDisplay` |
-
-### Platform notes
-
-- **Wayland**: Requires `xdg-desktop-portal` exposing `Screenshot` and `RemoteDesktop` on the session D-Bus, plus `org.a11y.Bus` for native UI trees. On first session grant, the portal returns a `restore_token` stored at `<state-dir>/wayland_restore_token` so subsequent runs avoid re-prompting.
-- **X11**: Requires the `XTEST` extension on the display server and an active `AT-SPI2` bus (if `AT-SPI2` is absent, e.g. under bare `Xvfb`, visual snapshots still work with an empty element list).
-- **Windows UIPI**: Per-monitor DPI awareness (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`) is enabled on `desktop.Open`. Under User Interface Privilege Isolation, a non-elevated process cannot send synthetic input to an elevated (Administrator) window; run at a matching privilege level when automating elevated apps.
 
 ## Verification
 
