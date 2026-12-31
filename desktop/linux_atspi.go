@@ -50,8 +50,10 @@ const (
 
 	atspiActivationWindow        = 2 * time.Second
 	atspiActivationWarmupTimeout = 800 * time.Millisecond
+	atspiWebContentsWarmup       = 2500 * time.Millisecond
 	atspiActivationPollStep      = 100 * time.Millisecond
 	atspiActivationQuietWindow   = 50 * time.Millisecond
+	maxProbedRootViewFrames      = 256
 
 	atspiPeerCallTimeout = 1200 * time.Millisecond
 	atspiDeadPeerTTL     = 5 * time.Second
@@ -98,10 +100,11 @@ type atspiNodeInfo struct {
 }
 
 type atspiClient struct {
-	env         func(string) (string, bool)
-	now         func() time.Time
-	callTimeout time.Duration
-	deadPeerTTL time.Duration
+	env               func(string) (string, bool)
+	now               func() time.Time
+	callTimeout       time.Duration
+	deadPeerTTL       time.Duration
+	webContentsWarmup time.Duration
 
 	mu          sync.Mutex
 	conn        *dbus.Conn
@@ -110,6 +113,9 @@ type atspiClient struct {
 	deadMu    sync.Mutex
 	deadPeers map[string]time.Time
 	aliveAt   map[string]time.Time
+
+	probedMu     sync.Mutex
+	probedFrames map[string]struct{}
 }
 
 func newATSPIClient(env func(string) (string, bool)) *atspiClient {
@@ -117,6 +123,33 @@ func newATSPIClient(env func(string) (string, bool)) *atspiClient {
 		env: env,
 		now: time.Now,
 	}
+}
+
+func (c *atspiClient) effectiveWebContentsWarmup() time.Duration {
+	if c.webContentsWarmup > 0 {
+		return c.webContentsWarmup
+	}
+	return atspiWebContentsWarmup
+}
+
+func (c *atspiClient) markFrameProbed(ref atspiObjRef) bool {
+	if ref.Name == "" || ref.Path == "" || ref.Path == atspiNullPath {
+		return false
+	}
+	key := ref.Name + "\x00" + string(ref.Path)
+	c.probedMu.Lock()
+	defer c.probedMu.Unlock()
+	if _, seen := c.probedFrames[key]; seen {
+		return false
+	}
+	if len(c.probedFrames) >= maxProbedRootViewFrames {
+		clear(c.probedFrames)
+	}
+	if c.probedFrames == nil {
+		c.probedFrames = make(map[string]struct{}, 16)
+	}
+	c.probedFrames[key] = struct{}{}
+	return true
 }
 
 func (c *atspiClient) effectiveCallTimeout() time.Duration {
@@ -383,14 +416,14 @@ func (c *atspiClient) elementsWithTransform(
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.walkElements(ctx, conn, windowID, targetBounds, transform)
+	out, dormantFrames, err := c.walkElements(ctx, conn, windowID, targetBounds, transform)
 	if err != nil {
 		return nil, err
 	}
-	if len(out) <= 1 && c.recentlyActivated() {
-		deadline := c.currentTime().Add(atspiActivationWarmupTimeout)
-		for len(out) <= 1 && c.currentTime().Before(deadline) {
-			remaining := min(atspiActivationPollStep, time.Until(deadline))
+	if woken := c.wakeChromiumRootViews(ctx, conn, dormantFrames); len(woken) > 0 {
+		deadline := c.currentTime().Add(c.effectiveWebContentsWarmup())
+		for hasAnyFrameRef(dormantFrames, woken) && c.currentTime().Before(deadline) {
+			remaining := min(atspiActivationPollStep, deadline.Sub(c.currentTime()))
 			if remaining <= 0 {
 				break
 			}
@@ -398,13 +431,72 @@ func (c *atspiClient) elementsWithTransform(
 				return nil, ctx.Err()
 			}
 			var walkErr error
-			out, walkErr = c.walkElements(ctx, conn, windowID, targetBounds, transform)
+			out, dormantFrames, walkErr = c.walkElements(ctx, conn, windowID, targetBounds, transform)
+			if walkErr != nil {
+				return nil, walkErr
+			}
+		}
+		return out, nil
+	}
+	if len(out) <= 1 && c.recentlyActivated() {
+		deadline := c.currentTime().Add(atspiActivationWarmupTimeout)
+		for len(out) <= 1 && c.currentTime().Before(deadline) {
+			remaining := min(atspiActivationPollStep, deadline.Sub(c.currentTime()))
+			if remaining <= 0 {
+				break
+			}
+			if werr := c.waitActivationSettle(ctx, conn, remaining); werr != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var walkErr error
+			out, _, walkErr = c.walkElements(ctx, conn, windowID, targetBounds, transform)
 			if walkErr != nil {
 				return nil, walkErr
 			}
 		}
 	}
 	return out, nil
+}
+
+// wakeChromiumRootViews probes top-level frame nodes that do not yet expose a web document child
+// via org.a11y.atspi.Accessible.GetAttributes. In Chromium and Electron AuraLinux (when
+// ScreenReaderEnabled is false on GNOME to avoid autostarting Orca), GetAttributes on a RootView
+// or BrowserRootView frame triggers AXPlatform::OnPropertiesUsedInWebContent, activating
+// AXMode::kWebContents on demand without CLI flags or window focus theft.
+func (c *atspiClient) wakeChromiumRootViews(ctx context.Context, conn *dbus.Conn, candidates []atspiObjRef) []atspiObjRef {
+	if len(candidates) == 0 {
+		return nil
+	}
+	var woken []atspiObjRef
+	for _, ref := range candidates {
+		if ctx.Err() != nil || c.isPeerDead(ref.Name) || !c.markFrameProbed(ref) {
+			continue
+		}
+		pCtx, cancel := c.peerContext(ctx)
+		var attrs map[string]string
+		err := conn.Object(ref.Name, ref.Path).
+			CallWithContext(pCtx, atspiIfaceAccessible+".GetAttributes", 0).
+			Store(&attrs)
+		cancel()
+		if err != nil {
+			c.markPeerDeadIfTimedOut(ctx, ref.Name, err)
+			continue
+		}
+		c.notePeerAlive(ref.Name)
+		if strings.Contains(attrs["class"], "RootView") {
+			woken = append(woken, ref)
+		}
+	}
+	return woken
+}
+
+func hasAnyFrameRef(candidates, targets []atspiObjRef) bool {
+	for _, t := range targets {
+		if slices.Contains(candidates, t) {
+			return true
+		}
+	}
+	return false
 }
 
 type atspiWalkFrame struct {
@@ -425,6 +517,7 @@ type atspiPendingBurst2 struct {
 }
 
 type atspiWalkResult struct {
+	role     string
 	pending  *atspiPendingBurst2
 	children []atspiObjRef
 }
@@ -432,6 +525,7 @@ type atspiWalkResult struct {
 type atspiNodeFuture struct {
 	ref      atspiObjRef
 	key      string
+	role     string
 	pending  *atspiPendingBurst2
 	children []*atspiNodeFuture
 }
@@ -448,7 +542,7 @@ func (c *atspiClient) walkElements(
 	windowID string,
 	targetBounds *cua.Rect,
 	transform atspiCoordTransform,
-) ([]rawElement, error) {
+) ([]rawElement, []atspiObjRef, error) {
 	startRef := atspiObjRef{Name: atspiRegistryDest, Path: atspiRootPath}
 	startIsRoot := true
 	if busName, objPath, ok := parseATSPIWindowID(windowID); ok {
@@ -456,7 +550,7 @@ func (c *atspiClient) walkElements(
 		startIsRoot = false
 	}
 	if startRef.Name == "" || startRef.Path == "" || startRef.Path == atspiNullPath {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var (
@@ -506,7 +600,7 @@ func (c *atspiClient) walkElements(
 
 	rootFut := schedule(startRef, 0, startIsRoot)
 	if rootFut == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var wg sync.WaitGroup
@@ -540,6 +634,7 @@ func (c *atspiClient) walkElements(
 					skipNode: item.skipNode,
 				}, transform)
 
+				item.fut.role = res.role
 				item.fut.pending = res.pending
 				if item.depth < maxATSPIDepth && len(res.children) > 0 && ctx.Err() == nil {
 					childDepth := item.depth + 1
@@ -573,25 +668,39 @@ func (c *atspiClient) walkElements(
 	}()
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Deterministic BFS assembly over the fetched node futures.
-	type bfsEntry struct {
-		fut   *atspiNodeFuture
-		depth int
+	type frameDocState struct {
+		ref       atspiObjRef
+		hasWebDoc bool
 	}
+	type bfsEntry struct {
+		fut      *atspiNodeFuture
+		depth    int
+		frameIdx int
+	}
+	var frames []frameDocState
 	visited := make(map[string]struct{}, min(len(memo), maxATSPINodes))
 	visited[rootFut.key] = struct{}{}
 	bfs := make([]bfsEntry, 0, min(len(memo), maxATSPINodes))
-	bfs = append(bfs, bfsEntry{fut: rootFut, depth: 0})
+	bfs = append(bfs, bfsEntry{fut: rootFut, depth: 0, frameIdx: -1})
 
 	var out []rawElement
 	for head := 0; head < len(bfs); head++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		cur := bfs[head]
+		frameIdx := cur.frameIdx
+		lowerFutRole := strings.ToLower(strings.TrimSpace(cur.fut.role))
+		if frameIdx < 0 && lowerFutRole == "frame" {
+			frames = append(frames, frameDocState{ref: cur.fut.ref})
+			frameIdx = len(frames) - 1
+		} else if frameIdx >= 0 && strings.HasPrefix(lowerFutRole, "document ") {
+			frames[frameIdx].hasWebDoc = true
+		}
 		if p := cur.fut.pending; p != nil {
 			var bounds cua.Rect
 			if rawExt, err := storeATSPIExtents(p.extCall); err == nil {
@@ -650,11 +759,18 @@ func (c *atspiClient) walkElements(
 				continue
 			}
 			visited[childFut.key] = struct{}{}
-			bfs = append(bfs, bfsEntry{fut: childFut, depth: cur.depth + 1})
+			bfs = append(bfs, bfsEntry{fut: childFut, depth: cur.depth + 1, frameIdx: frameIdx})
 		}
 	}
 
-	return out, nil
+	var dormantFrames []atspiObjRef
+	for _, f := range frames {
+		if !f.hasWebDoc {
+			dormantFrames = append(dormantFrames, f.ref)
+		}
+	}
+
+	return out, dormantFrames, nil
 }
 
 func (c *atspiClient) inspectWalkFrame(
@@ -724,7 +840,7 @@ func (c *atspiClient) inspectWalkFrame(
 	// Unnamed layout containers (including GTK4 "generic") are pruned during traversal:
 	// skip Burst 2 completely (0 extra D-Bus calls).
 	if isATSPIContainerRole(role) && strings.TrimSpace(name) == "" {
-		return atspiWalkResult{children: resolveChildren()}
+		return atspiWalkResult{role: role, children: resolveChildren()}
 	}
 
 	resolvedChildren := resolveChildren()
@@ -743,6 +859,7 @@ func (c *atspiClient) inspectWalkFrame(
 	}
 
 	return atspiWalkResult{
+		role: role,
 		pending: &atspiPendingBurst2{
 			ref:      frame.ref,
 			role:     role,

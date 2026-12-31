@@ -2979,3 +2979,184 @@ func TestATSPIUnresponsivePeerCircuitBreakerAndGNOMESessionGuard(t *testing.T) {
 		}
 	})
 }
+
+type rootViewATSPINode struct {
+	dynamicATSPINode
+	attrs        map[string]string
+	attrCalls    atomic.Int64
+	onGetAttrsFn func()
+}
+
+func (n *rootViewATSPINode) GetAttributes() (map[string]string, *dbus.Error) {
+	n.attrCalls.Add(1)
+	if n.onGetAttrsFn != nil {
+		n.onGetAttrsFn()
+	}
+	out := make(map[string]string, len(n.attrs))
+	for k, v := range n.attrs {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func TestATSPIGetAttributesWakesLazyChromiumRootViewWebContents(t *testing.T) {
+	t.Parallel()
+
+	busAddr := startPrivateDBusDaemon(t)
+	conn, err := dbus.Connect(busAddr)
+	if err != nil {
+		t.Fatalf("connect AT-SPI2 bus: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if reply, rErr := conn.RequestName(atspiRegistryDest, dbus.NameFlagDoNotQueue); rErr != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("RequestName(%s) = (%v, %v)", atspiRegistryDest, reply, rErr)
+	}
+
+	peerConn, err := dbus.Connect(busAddr)
+	if err != nil {
+		t.Fatalf("connect peerConn: %v", err)
+	}
+	t.Cleanup(func() { _ = peerConn.Close() })
+	peerName := peerConn.Names()[0]
+
+	visWord := uint32((1 << atspiStateBitVisible) | (1 << atspiStateBitShowing) | (1 << atspiStateBitEnabled))
+
+	appPath := dbus.ObjectPath("/org/a11y/atspi/accessible/app")
+	electronFramePath := dbus.ObjectPath("/org/a11y/atspi/accessible/1")
+	docPath := dbus.ObjectPath("/org/a11y/atspi/accessible/2")
+	folderPath := dbus.ObjectPath("/org/a11y/atspi/accessible/3")
+	emptyRootViewPath := dbus.ObjectPath("/org/a11y/atspi/accessible/4")
+
+	docNode := &dynamicATSPINode{
+		role:     "document web",
+		name:     "Obsidian Vault",
+		ifaces:   []string{atspiIfaceAccessible, atspiIfaceComponent},
+		states:   []uint32{visWord},
+		bounds:   atspiExtents{X: 66, Y: 32, W: 1854, H: 1048},
+		children: []atspiObjRef{{Name: peerName, Path: folderPath}},
+	}
+	folderNode := &dynamicATSPINode{
+		role:   "tree item",
+		name:   "Personal",
+		ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent},
+		states: []uint32{visWord},
+		bounds: atspiExtents{X: 120, Y: 140, W: 180, H: 26},
+	}
+
+	var electronFrame *rootViewATSPINode
+	electronFrame = &rootViewATSPINode{
+		dynamicATSPINode: dynamicATSPINode{
+			role:   "frame",
+			name:   "Obsidian 1.16.2",
+			ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent},
+			states: []uint32{visWord},
+			bounds: atspiExtents{X: 66, Y: 32, W: 1854, H: 1048},
+			// Initially dormant: Chromium returns a null placeholder child until GetAttributes wakes AXMode::kWebContents.
+			children: []atspiObjRef{{Name: peerName, Path: atspiNullPath}},
+		},
+		attrs: map[string]string{"class": "RootView", "explicit-name": "true"},
+		onGetAttrsFn: func() {
+			go func() {
+				time.Sleep(40 * time.Millisecond)
+				electronFrame.mu.Lock()
+				electronFrame.children = []atspiObjRef{{Name: peerName, Path: docPath}}
+				electronFrame.mu.Unlock()
+			}()
+		},
+	}
+
+	emptyRootView := &rootViewATSPINode{
+		dynamicATSPINode: dynamicATSPINode{
+			role:   "frame",
+			name:   "Task Manager",
+			ifaces: []string{atspiIfaceAccessible, atspiIfaceComponent},
+			states: []uint32{visWord},
+			bounds: atspiExtents{X: 100, Y: 100, W: 600, H: 400},
+		},
+		attrs: map[string]string{"class": "RootView"},
+	}
+
+	appNode := &dynamicATSPINode{
+		role:   "application",
+		name:   "obsidian",
+		ifaces: []string{atspiIfaceAccessible},
+		states: []uint32{visWord},
+		children: []atspiObjRef{
+			{Name: peerName, Path: electronFramePath},
+			{Name: peerName, Path: emptyRootViewPath},
+		},
+	}
+	rootNode := &dynamicATSPINode{
+		role:     "desktop frame",
+		name:     "root",
+		ifaces:   []string{atspiIfaceAccessible},
+		states:   []uint32{visWord},
+		children: []atspiObjRef{{Name: peerName, Path: appPath}},
+	}
+
+	_ = conn.Export(rootNode, atspiRootPath, atspiIfaceAccessible)
+	_ = conn.Export(rootNode, atspiRootPath, "org.freedesktop.DBus.Properties")
+
+	for path, node := range map[dbus.ObjectPath]any{
+		appPath:           appNode,
+		electronFramePath: electronFrame,
+		docPath:           docNode,
+		folderPath:        folderNode,
+		emptyRootViewPath: emptyRootView,
+	} {
+		_ = peerConn.Export(node, path, atspiIfaceAccessible)
+		_ = peerConn.Export(node, path, atspiIfaceComponent)
+		_ = peerConn.Export(node, path, "org.freedesktop.DBus.Properties")
+	}
+
+	client := &atspiClient{
+		env: func(k string) (string, bool) {
+			if k == "AT_SPI_BUS_ADDRESS" {
+				return busAddr, true
+			}
+			return "", false
+		},
+		now:               time.Now,
+		webContentsWarmup: 350 * time.Millisecond,
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	// 1. First window-scoped walk on dormant Electron RootView calls GetAttributes once,
+	// wakes AXMode::kWebContents, and returns frame + document web + Personal treeitem!
+	winID := formatATSPIWindowID(peerName, electronFramePath)
+	elems, err := client.elements(context.Background(), winID, nil)
+	if err != nil {
+		t.Fatalf("elements(Obsidian): %v", err)
+	}
+	if len(elems) != 3 || elems[2].Name != "Personal" {
+		t.Fatalf("expected [frame, document web, Personal], got %+v", elems)
+	}
+	if got := electronFrame.attrCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 GetAttributes probe on Obsidian frame, got %d", got)
+	}
+
+	// 2. Subsequent walk sees hasWebDoc=true -> 0 extra GetAttributes probes.
+	elems2, err := client.elements(context.Background(), winID, nil)
+	if err != nil || len(elems2) != 3 {
+		t.Fatalf("second elements(Obsidian): len=%d err=%v", len(elems2), err)
+	}
+	if got := electronFrame.attrCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 new GetAttributes probes on warm frame, got %d", got)
+	}
+
+	// 3. RootView dialog without web contents is probed at most once and memoized on subsequent calls.
+	emptyWinID := formatATSPIWindowID(peerName, emptyRootViewPath)
+	if _, err := client.elements(context.Background(), emptyWinID, nil); err != nil {
+		t.Fatalf("first elements(emptyRootView): %v", err)
+	}
+	tSecond := time.Now()
+	if _, err := client.elements(context.Background(), emptyWinID, nil); err != nil {
+		t.Fatalf("second elements(emptyRootView): %v", err)
+	}
+	if dur := time.Since(tSecond); dur > 100*time.Millisecond {
+		t.Fatalf("memoized emptyRootView took %v, expected immediate return without warmup poll", dur)
+	}
+	if got := emptyRootView.attrCalls.Load(); got != 1 {
+		t.Fatalf("expected emptyRootView probed once, got %d", got)
+	}
+}
