@@ -1679,4 +1679,65 @@ func TestPresenceOverlayShadowDOMAXTreeAndVisionIsolation(t *testing.T) {
 	if len(navRes.Snapshot.Elements) != 1 || navRes.Snapshot.Elements[0].Name != "Continue" {
 		t.Fatalf("expected clean AXTree after navigate, got %+v", navRes.Snapshot.Elements)
 	}
+
+	// Verify EndSession removes __cua_presence_host and detaches the CDP target session while keeping the tab open,
+	// and a subsequent Act/Snapshot re-attaches, resets __cua_presence_disabled=false, and re-mounts self-healing presence.
+	if _, err := eng.Act(ctx, tab.ID, navRes.Snapshot.ID, []Action{
+		{Kind: ActEvalJS, Text: `(() => {
+			window.__presenceRemovedCount = 0;
+			window.__disabledAtRemoval = false;
+			const obs = new MutationObserver((records) => {
+				for (const rec of records) {
+					for (const n of rec.removedNodes) {
+						if (n && n.id === "__cua_presence_host") {
+							window.__presenceRemovedCount++;
+							window.__disabledAtRemoval = !!window.__cua_presence_disabled;
+						}
+					}
+				}
+			});
+			obs.observe(document.documentElement, { childList: true });
+			return "ok";
+		})()`},
+	}, false, Hooks{}); err != nil {
+		t.Fatalf("install removal observer failed: %v", err)
+	}
+
+	eng.EndSession(ctx)
+
+	tabsAfterEnd, err := eng.Tabs(ctx)
+	if err != nil || len(tabsAfterEnd) != 1 || tabsAfterEnd[0].ID != tab.ID || !tabsAfterEnd[0].Active {
+		t.Fatalf("Tabs after EndSession = (%+v, %v), want open active tab %s", tabsAfterEnd, err, tab.ID)
+	}
+
+	reattachRes, err := eng.Act(ctx, "", "", []Action{
+		{Kind: ActEvalJS, Text: `(() => {
+			const h = document.getElementById("__cua_presence_host");
+			const mountedOnReattach = !!h;
+			const disabledFlag = !!window.__cua_presence_disabled;
+			if (h) h.remove();
+			return JSON.stringify({
+				removedOnEnd: window.__presenceRemovedCount,
+				disabledAtRemoval: window.__disabledAtRemoval,
+				mountedOnReattach,
+				disabledFlag
+			});
+		})()`},
+		{Kind: ActWaitSettle, TimeoutMs: 100},
+	}, false, Hooks{})
+	if err != nil {
+		t.Fatalf("Act after EndSession re-attach failed: %v", err)
+	}
+	for _, want := range []string{`"removedOnEnd":1`, `"disabledAtRemoval":true`, `"mountedOnReattach":true`, `"disabledFlag":false`} {
+		if !strings.Contains(reattachRes.EvalOutput, want) {
+			t.Fatalf("re-attach presence check missing %s; got %s", want, reattachRes.EvalOutput)
+		}
+	}
+	healedCheck, err := eng.Act(ctx, tab.ID, reattachRes.Snapshot.ID, []Action{
+		{Kind: ActEvalJS, Text: `String(!!document.getElementById("__cua_presence_host"))`},
+	}, false, Hooks{})
+	if err != nil || healedCheck.EvalOutput != "true" {
+		t.Fatalf("expected re-attached presence MutationObserver to self-heal, got (%q, %v)", healedCheck.EvalOutput, err)
+	}
+	eng.EndSession(ctx)
 }

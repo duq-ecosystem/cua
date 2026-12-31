@@ -219,16 +219,14 @@ func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
 		}
 	}
 
-	var (
-		ctxOpts         []chromedp.ContextOption
-		createdAttachID target.ID
-	)
+	ctxOpts := []chromedp.ContextOption{chromedp.WithDetachOnCancel()}
+	var createdAttachID target.ID
 	if attach {
 		createdAttachID, err = createAttachedTabTarget(ctx, browserCtx)
 		if err != nil {
 			return Tab{}, fmt.Errorf("browser: open tab: %w", err)
 		}
-		ctxOpts = append(ctxOpts, chromedp.WithDetachOnCancel(), chromedp.WithTargetID(createdAttachID))
+		ctxOpts = append(ctxOpts, chromedp.WithTargetID(createdAttachID))
 	} else if reuseBootstrap {
 		ctxOpts = append(ctxOpts, chromedp.WithTargetID(target.ID(candidateBootstrapID)))
 	}
@@ -237,10 +235,16 @@ func (e *Engine) OpenTab(ctx context.Context, rawURL string) (Tab, error) {
 	if err := runInitWithCaller(ctx, tabCancel, func() error {
 		return chromedp.Do(tabCtx)
 	}); err != nil {
+		closedID := createdAttachID
+		if closedID == "" && !reuseBootstrap {
+			if c := chromedp.FromContext(tabCtx); c != nil && c.Target != nil {
+				closedID = c.Target.TargetID
+			}
+		}
 		tabCancel()
-		if createdAttachID != "" {
+		if closedID != "" {
 			cleanupCtx, cleanupCancel := context.WithTimeout(browserCtx, 500*time.Millisecond)
-			_, _ = chromedp.CallBrowser(cleanupCtx, target.CloseTarget, target.CloseTargetParams{TargetID: createdAttachID})
+			_, _ = chromedp.CallBrowser(cleanupCtx, target.CloseTarget, target.CloseTargetParams{TargetID: closedID})
 			cleanupCancel()
 		}
 		return Tab{}, fmt.Errorf("browser: open tab: %w", err)
@@ -483,6 +487,51 @@ func waitTargetClosed(opCtx context.Context, id target.ID) {
 	}
 }
 
+// EndSession removes the in-page presence overlay and detaches active CDP target sessions
+// from all currently attached tabs without closing the tabs or starting an idle browser.
+func (e *Engine) EndSession(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.Lock()
+	if e.closed || len(e.tabs) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	detached := make([]*tabSession, 0, len(e.tabs))
+	for _, ts := range e.tabs {
+		detached = append(detached, ts)
+	}
+	e.tabs = make(map[string]*tabSession)
+	e.mu.Unlock()
+
+	for _, ts := range detached {
+		ts.mu.Lock()
+		e.removeTabPresence(ts)
+		tabCtx := ts.ctx
+		tabCancel := ts.cancel
+		ts.mu.Unlock()
+
+		if tabCancel != nil {
+			tabCancel()
+		}
+		if tabCtx != nil {
+			done := make(chan struct{})
+			go func() {
+				_ = chromedp.Cancel(tabCtx)
+				close(done)
+			}()
+			timer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-done:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+	}
+}
+
 // Snapshot captures the pruned accessibility tree and optional Set-of-Marks JPEG screenshot for a tab.
 func (e *Engine) Snapshot(ctx context.Context, opts SnapshotOptions) (cua.Snapshot, error) {
 	ts, err := e.resolveTab(ctx, opts.TabID)
@@ -552,7 +601,6 @@ func (e *Engine) resolveTab(callerCtx context.Context, tabID string) (*tabSessio
 			e.activeTabID = ""
 		}
 	}
-	attach := e.sessionAttach
 	e.mu.Unlock()
 
 	opCtx, cancel := deriveOpContext(browserCtx, callerCtx)
@@ -592,10 +640,10 @@ func (e *Engine) resolveTab(callerCtx context.Context, tabID string) (*tabSessio
 		return ts, nil
 	}
 
-	return e.attachExistingTarget(callerCtx, browserCtx, targetID, attach)
+	return e.attachExistingTarget(callerCtx, browserCtx, targetID)
 }
 
-func (e *Engine) attachExistingTarget(callerCtx, browserCtx context.Context, targetID string, attach bool) (*tabSession, error) {
+func (e *Engine) attachExistingTarget(callerCtx, browserCtx context.Context, targetID string) (*tabSession, error) {
 	e.mu.Lock()
 	if ts, ok := e.tabs[targetID]; ok && ts.ctx.Err() == nil {
 		if e.activeTabID == "" {
@@ -606,9 +654,9 @@ func (e *Engine) attachExistingTarget(callerCtx, browserCtx context.Context, tar
 	}
 	e.mu.Unlock()
 
-	ctxOpts := []chromedp.ContextOption{chromedp.WithTargetID(target.ID(targetID))}
-	if attach {
-		ctxOpts = append(ctxOpts, chromedp.WithDetachOnCancel())
+	ctxOpts := []chromedp.ContextOption{
+		chromedp.WithTargetID(target.ID(targetID)),
+		chromedp.WithDetachOnCancel(),
 	}
 	tabCtx, tabCancel := chromedp.NewContext(browserCtx, ctxOpts...)
 

@@ -803,6 +803,47 @@ func TestExtensionBridgeAuthAndFullCDPRoundTrip(t *testing.T) {
 		t.Fatalf("Tabs = (%+v, %v), want only agent-managed tab 101 (personal tab hidden)", tabs, err)
 	}
 
+	// EndSession on an unopened Engine is a no-op and never launches a browser binary.
+	idleEng := New(Config{
+		Mode:       ModeManaged,
+		BinaryPath: "nonexistent-browser-binary-for-end-session",
+		Headless:   true,
+	})
+	idleEng.EndSession(ctx)
+	_ = idleEng.Close()
+
+	// EndSession detaches Target.detachFromTarget (releasing chrome.debugger) while leaving tab 101 open in the group,
+	// and subsequent Snapshot/Act transparently re-attaches to the active tab.
+	peer.mu.Lock()
+	sessionsBeforeEnd := len(peer.sessions)
+	peer.mu.Unlock()
+	if sessionsBeforeEnd != 1 {
+		t.Fatalf("active sessions before EndSession = %d, want 1", sessionsBeforeEnd)
+	}
+	eng.EndSession(ctx)
+	peer.mu.Lock()
+	sessionsAfterEnd := len(peer.sessions)
+	_, tabStillInGroup := peer.tabs[101]
+	peer.mu.Unlock()
+	if sessionsAfterEnd != 0 || !tabStillInGroup {
+		t.Fatalf("after EndSession: activeSessions=%d (want 0), tabStillInGroup=%v (want true)", sessionsAfterEnd, tabStillInGroup)
+	}
+	tabsAfterEnd, err := eng.Tabs(ctx)
+	if err != nil || len(tabsAfterEnd) != 1 || tabsAfterEnd[0].ID != "101" || !tabsAfterEnd[0].Active {
+		t.Fatalf("Tabs after EndSession = (%+v, %v), want active tab 101", tabsAfterEnd, err)
+	}
+	reSnap, err := eng.Snapshot(ctx, SnapshotOptions{})
+	if err != nil || len(reSnap.Elements) != 2 {
+		t.Fatalf("Snapshot after EndSession re-attach = (%+v, %v)", reSnap, err)
+	}
+	peer.mu.Lock()
+	sessionsAfterReattach := len(peer.sessions)
+	peer.mu.Unlock()
+	if sessionsAfterReattach != 1 {
+		t.Fatalf("active sessions after re-attach = %d, want 1", sessionsAfterReattach)
+	}
+	eng.EndSession(ctx)
+
 	// Verify /cdp/ rejects any non-empty Origin header.
 	if _, err := dialWS(ctx, bridge.CDPWSURL(), http.Header{"Origin": []string{"https://evil.example"}}); err == nil {
 		t.Fatal("expected /cdp/ to reject non-empty Origin header")

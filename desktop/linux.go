@@ -865,6 +865,40 @@ func namedKeysym(name string) (uint32, bool) {
 		return keysymMenu, true
 	case "plus":
 		return uint32('+'), true
+	case "comma":
+		return uint32(','), true
+	case "period", "dot":
+		return uint32('.'), true
+	case "slash":
+		return uint32('/'), true
+	case "backslash":
+		return uint32('\\'), true
+	case "semicolon":
+		return uint32(';'), true
+	case "colon":
+		return uint32(':'), true
+	case "apostrophe", "quote":
+		return uint32('\''), true
+	case "quotedbl":
+		return uint32('"'), true
+	case "bracketleft":
+		return uint32('['), true
+	case "bracketright":
+		return uint32(']'), true
+	case "braceleft":
+		return uint32('{'), true
+	case "braceright":
+		return uint32('}'), true
+	case "minus", "subtract":
+		return uint32('-'), true
+	case "underscore":
+		return uint32('_'), true
+	case "equal", "equals":
+		return uint32('='), true
+	case "grave", "backquote":
+		return uint32('`'), true
+	case "asciitilde", "tilde":
+		return uint32('~'), true
 	}
 	if strings.HasPrefix(lower, "f") && len(lower) >= 2 && len(lower) <= 3 {
 		if n, err := strconv.Atoi(lower[1:]); err == nil && n >= 1 && n <= 12 {

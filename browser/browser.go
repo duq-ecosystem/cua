@@ -143,7 +143,7 @@ func (e *Engine) resolveBridgeLocked() *ExtensionBridge {
 }
 
 func (e *Engine) shouldUpgradeIdleAutoSessionLocked() bool {
-	if !e.started || e.sessionViaExt || len(e.tabs) > 0 || e.mode() != ModeAuto {
+	if !e.started || e.sessionViaExt || len(e.tabs) > 0 || (!e.sessionAttach && e.activeTabID != "") || e.mode() != ModeAuto {
 		return false
 	}
 	br := e.cfg.ExtensionBridge

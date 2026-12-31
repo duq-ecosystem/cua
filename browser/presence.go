@@ -122,7 +122,7 @@ func buildPresenceBootstrapScript(label, color string) string {
 	colorJSON, _ := json.Marshal(color)
 	hostIDJSON, _ := json.Marshal(presenceHostID)
 	return fmt.Sprintf(`(() => {
-  if (window.__cua_presence_disabled) return;
+  window.__cua_presence_disabled = false;
   const HOST_ID = %s;
   const LABEL = %s;
   const COLOR = %s;
