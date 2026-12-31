@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "CUA Browser Bridge",
   "short_name": "CUA",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Local browser bridge with tab group isolation over Chrome DevTools Protocol.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmBwm5MTySL8C3S3hpaLLal5Q9E5rZ2hDSskHrEx6q9nP1SZPQkuf9GdnESlPzL0fPec9Ij2SryIbOcjwhWgw/r2IY7yyWK7jZXHbRINDuiLHXsHB+GK7XetPmyF6MGlGWIuADoNV5cEy9tQ6+TqO+kIxFQJlGWyUXnXbpChP0lGSgNnSZ3rHh18JTZimjyjGcXNSg/mV4KtgdMYxCZYWwUZOoJYr72LVuzpTPIpW+fZMCdRpDb7cTd4Qas6mRgk0PR1NuKsdWQ6EgOOFodr2Bl3KX+iqXLak7LYZWqleNe9PdbtesAgBCj3v/48/STEGZbhANnFTGSFTrul0J18HCQIDAQAB",
   "icons": {

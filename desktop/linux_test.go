@@ -1272,6 +1272,8 @@ type fakeX11WireServer struct {
 	perKC            int
 	keymap           []xproto.Keysym
 	activeXKBGroup   byte
+	lockedGroups     []byte
+	remapCount       int
 	netActiveWin     xproto.Window
 	inputFocusWin    xproto.Window
 	clientList       []xproto.Window
@@ -1442,6 +1444,15 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 			}
 
 		case opXKB:
+			if data1 == xkbReqLatchLockState {
+				if len(req) >= 16 && req[8] != 0 {
+					s.mu.Lock()
+					s.activeXKBGroup = req[9]
+					s.lockedGroups = append(s.lockedGroups, req[9])
+					s.mu.Unlock()
+				}
+				continue
+			}
 			var rep [32]byte
 			rep[0] = 1
 			binary.LittleEndian.PutUint16(rep[2:4], seq)
@@ -1708,6 +1719,7 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 					s.keymap[dstBase+col] = sym
 				}
 			}
+			s.remapCount++
 			s.mu.Unlock()
 
 		case opXTest:
@@ -1740,15 +1752,16 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 							col = 0
 						}
 						sym := s.keymap[base+col]
+						isShiftKey := s.keymap[base] == keysymShiftL
 						switch evType {
 						case xproto.KeyPress:
-							if sym == keysymShiftL {
+							if isShiftKey {
 								s.shiftPressed = true
 							} else {
 								s.typedKeysyms = append(s.typedKeysyms, sym)
 							}
 						case xproto.KeyRelease:
-							if sym == keysymShiftL {
+							if isShiftKey {
 								s.shiftPressed = false
 							}
 						}
@@ -2018,6 +2031,11 @@ func TestX11WireProtocolFocusSyncEWMHAndUnicodeEmojiTyping(t *testing.T) {
 	srv.mu.Lock()
 	gotSyms := append([]xproto.Keysym(nil), srv.typedKeysyms...)
 	srv.mu.Unlock()
+	for i, s := range gotSyms {
+		if u, ok := legacyX11KeysymToUnicode(s); ok {
+			gotSyms[i] = u
+		}
+	}
 
 	wantRawSyms := textToKeysyms(wantPhrase)
 	wantSyms := make([]xproto.Keysym, len(wantRawSyms))
@@ -3320,5 +3338,192 @@ func TestX11RussianGroupAcceleratorPunctuationVsTypeText(t *testing.T) {
 	}
 	if got := takeEvents(); !slices.Equal(got, wantTypeComma) {
 		t.Fatalf("TypeText(\",\") events = %+v, want %+v", got, wantTypeComma)
+	}
+}
+
+func TestLegacyX11CyrillicKeysymMappingCoversAll66RussianLetters(t *testing.T) {
+	t.Parallel()
+
+	pairs := []struct {
+		legacy xproto.Keysym
+		r      rune
+	}{
+		{0x06a3, 'ё'}, {0x06b3, 'Ё'}, {0x06b0, '№'},
+		{0x06a4, 'є'}, {0x06a6, 'і'}, {0x06a7, 'ї'}, {0x06ad, 'ґ'}, {0x06ae, 'ў'},
+		{0x06b4, 'Є'}, {0x06b6, 'І'}, {0x06b7, 'Ї'}, {0x06bd, 'Ґ'}, {0x06be, 'Ў'},
+		{0x06c1, 'а'}, {0x06c2, 'б'}, {0x06d7, 'в'}, {0x06c7, 'г'}, {0x06c4, 'д'}, {0x06c5, 'е'},
+		{0x06d6, 'ж'}, {0x06da, 'з'}, {0x06c9, 'и'}, {0x06ca, 'й'}, {0x06cb, 'к'}, {0x06cc, 'л'},
+		{0x06cd, 'м'}, {0x06ce, 'н'}, {0x06cf, 'о'}, {0x06d0, 'п'}, {0x06d2, 'р'}, {0x06d3, 'с'},
+		{0x06d4, 'т'}, {0x06d5, 'у'}, {0x06c6, 'ф'}, {0x06c8, 'х'}, {0x06c3, 'ц'}, {0x06de, 'ч'},
+		{0x06db, 'ш'}, {0x06dd, 'щ'}, {0x06df, 'ъ'}, {0x06d9, 'ы'}, {0x06d8, 'ь'}, {0x06dc, 'э'},
+		{0x06c0, 'ю'}, {0x06d1, 'я'},
+		{0x06e1, 'А'}, {0x06e2, 'Б'}, {0x06f7, 'В'}, {0x06e7, 'Г'}, {0x06e4, 'Д'}, {0x06e5, 'Е'},
+		{0x06f6, 'Ж'}, {0x06fa, 'З'}, {0x06e9, 'И'}, {0x06ea, 'Й'}, {0x06eb, 'К'}, {0x06ec, 'Л'},
+		{0x06ed, 'М'}, {0x06ee, 'Н'}, {0x06ef, 'О'}, {0x06f0, 'П'}, {0x06f2, 'Р'}, {0x06f3, 'С'},
+		{0x06f4, 'Т'}, {0x06f5, 'У'}, {0x06e6, 'Ф'}, {0x06e8, 'Х'}, {0x06e3, 'Ц'}, {0x06fe, 'Ч'},
+		{0x06fb, 'Ш'}, {0x06fd, 'Щ'}, {0x06ff, 'Ъ'}, {0x06f9, 'Ы'}, {0x06f8, 'Ь'}, {0x06fc, 'Э'},
+		{0x06e0, 'Ю'}, {0x06f1, 'Я'},
+	}
+	seenRu := make(map[rune]bool, 66)
+	for _, p := range pairs {
+		got, ok := legacyX11KeysymToUnicode(p.legacy)
+		want := xproto.Keysym(runeToKeysym(p.r))
+		if !ok || got != want {
+			t.Fatalf("legacyX11KeysymToUnicode(%#04x) = (%#x, %v), want (%#x, true) for %q", p.legacy, got, ok, want, p.r)
+		}
+		if (p.r >= 'а' && p.r <= 'я') || (p.r >= 'А' && p.r <= 'Я') || p.r == 'ё' || p.r == 'Ё' {
+			seenRu[p.r] = true
+		}
+	}
+	if len(seenRu) != 66 {
+		t.Fatalf("covered %d Russian letters, want all 66 (а..я + А..Я + ё + Ё)", len(seenRu))
+	}
+	if _, ok := legacyX11KeysymToUnicode(0x06a0); ok {
+		t.Fatal("expected 0x06a0 to return ok=false")
+	}
+	if _, ok := legacyX11KeysymToUnicode(0x0700); ok {
+		t.Fatal("expected 0x0700 to return ok=false")
+	}
+}
+
+func TestX11BilingualTypeTextSwitchesXKBGroupWithoutScratchRemapAndRestoresGroup(t *testing.T) {
+	t.Parallel()
+
+	const (
+		minKC    = xproto.Keycode(8)
+		maxKC    = xproto.Keycode(140)
+		perKC    = 4
+		kcShiftL = xproto.Keycode(9)
+	)
+	keymap := make([]xproto.Keysym, (int(maxKC)-int(minKC)+1)*perKC)
+	setRow := func(kc xproto.Keycode, g0, g0Shift, g1, g1Shift xproto.Keysym) {
+		base := (int(kc) - int(minKC)) * perKC
+		keymap[base+0] = g0
+		keymap[base+1] = g0Shift
+		keymap[base+2] = g1
+		keymap[base+3] = g1Shift
+	}
+	setRow(kcShiftL, keysymShiftL, 0, keysymShiftL, 0)
+
+	nextKC := xproto.Keycode(10)
+	// Group 0: full Latin a..z / A..Z on 26 keys; Group 1: legacy KOI8-R Cyrillic letters on the same physical keys + remaining 7 keys.
+	ruLower := []xproto.Keysym{
+		0x06c1, 0x06c2, 0x06d7, 0x06c7, 0x06c4, 0x06c5, 0x06a3, 0x06d6, 0x06da, 0x06c9, 0x06ca,
+		0x06cb, 0x06cc, 0x06cd, 0x06ce, 0x06cf, 0x06d0, 0x06d2, 0x06d3, 0x06d4, 0x06d5, 0x06c6,
+		0x06c8, 0x06c3, 0x06de, 0x06db, 0x06dd, 0x06df, 0x06d9, 0x06d8, 0x06dc, 0x06c0, 0x06d1,
+	}
+	ruUpper := []xproto.Keysym{
+		0x06e1, 0x06e2, 0x06f7, 0x06e7, 0x06e4, 0x06e5, 0x06b3, 0x06f6, 0x06fa, 0x06e9, 0x06ea,
+		0x06eb, 0x06ec, 0x06ed, 0x06ee, 0x06ef, 0x06f0, 0x06f2, 0x06f3, 0x06f4, 0x06f5, 0x06e6,
+		0x06e8, 0x06e3, 0x06fe, 0x06fb, 0x06fd, 0x06ff, 0x06f9, 0x06f8, 0x06fc, 0x06e0, 0x06f1,
+	}
+	for i := range 33 {
+		var g0, g0s xproto.Keysym
+		if i < 26 {
+			g0 = xproto.Keysym('a' + i)
+			g0s = xproto.Keysym('A' + i)
+		} else {
+			// Bracket/punctuation physical keys hosting remaining Cyrillic letters on ЙЦУКЕН.
+			extras := [][2]xproto.Keysym{
+				{'[', '{'}, {']', '}'}, {';', ':'}, {'\'', '"'}, {',', '<'}, {'.', '>'}, {'`', '~'},
+			}
+			g0 = extras[i-26][0]
+			g0s = extras[i-26][1]
+		}
+		setRow(nextKC, g0, g0s, ruLower[i], ruUpper[i])
+		nextKC++
+	}
+	// Shared digits, space, hyphen/em-dash, equals, parens, slash/Russian punctuation:
+	digitShiftG0 := ")!@#$%^&*("
+	digitShiftG1 := []xproto.Keysym{')', '!', '"', 0x06b0, ';', '%', ':', '?', '*', '('}
+	for d := range 10 {
+		ch := xproto.Keysym('0' + d)
+		setRow(nextKC, ch, xproto.Keysym(digitShiftG0[d]), ch, digitShiftG1[d])
+		nextKC++
+	}
+	setRow(nextKC, ' ', ' ', ' ', ' ')
+	nextKC++
+	setRow(nextKC, '-', '_', '-', '_')
+	nextKC++
+	setRow(nextKC, '=', '+', '=', '+')
+	nextKC++
+	setRow(nextKC, '/', '?', '.', ',')
+	nextKC++
+	setRow(nextKC, xproto.Keysym(runeToKeysym('—')), 0, xproto.Keysym(runeToKeysym('—')), 0)
+
+	decodeTypedSym := func(sym xproto.Keysym) rune {
+		if uSym, ok := legacyX11KeysymToUnicode(sym); ok {
+			sym = uSym
+		}
+		if sym >= 0x20 && sym <= 0x7e {
+			return rune(sym)
+		}
+		if (sym & 0xff000000) == 0x01000000 {
+			return rune(sym & 0x00ffffff)
+		}
+		return '?'
+	}
+
+	srv := &fakeX11WireServer{
+		root:           0x1,
+		minKC:          minKC,
+		maxKC:          maxKC,
+		perKC:          perKC,
+		keymap:         keymap,
+		activeXKBGroup: 1, // Start in Russian layout (group 1)!
+	}
+	b := startFakeX11WireServer(t, srv)
+	t.Cleanup(func() { _ = b.Close() })
+
+	input := "Запусти Obsidian на ноутбуке (vision=false) — 33 буквы ёжик ЭЮЯ!"
+	if err := b.TypeText(context.Background(), input); err != nil {
+		t.Fatalf("TypeText bilingual: %v", err)
+	}
+
+	srv.mu.Lock()
+	gotRemaps := srv.remapCount
+	gotFinalGroup := srv.activeXKBGroup
+	gotLocks := slices.Clone(srv.lockedGroups)
+	gotSyms := slices.Clone(srv.typedKeysyms)
+	srv.typedKeysyms = nil
+	srv.lockedGroups = nil
+	srv.mu.Unlock()
+
+	if gotRemaps != 0 {
+		t.Fatalf("ChangeKeyboardMapping count = %d, want 0 (pure XKB group switching)", gotRemaps)
+	}
+	if gotFinalGroup != 1 {
+		t.Fatalf("final activeXKBGroup = %d, want 1 (restored Russian layout)", gotFinalGroup)
+	}
+	if len(gotLocks) < 4 || !slices.Contains(gotLocks, 0) || !slices.Contains(gotLocks, 1) {
+		t.Fatalf("lockedGroups = %v, expected 1<->0 X_kbLatchLockState transitions", gotLocks)
+	}
+	var gotText strings.Builder
+	for _, sym := range gotSyms {
+		gotText.WriteRune(decodeTypedSym(sym))
+	}
+	if gotText.String() != input {
+		t.Fatalf("typed text = %q, want %q", gotText.String(), input)
+	}
+
+	// Ending on a Group 0 (Latin) suffix when started in Group 1 MUST restore activeXKBGroup back to 1 via defer.
+	tailInput := "Открой Obsidian"
+	if err := b.TypeText(context.Background(), tailInput); err != nil {
+		t.Fatalf("TypeText(tail Latin): %v", err)
+	}
+	srv.mu.Lock()
+	tailRemaps := srv.remapCount
+	tailFinalGroup := srv.activeXKBGroup
+	tailSyms := slices.Clone(srv.typedKeysyms)
+	srv.mu.Unlock()
+	if tailRemaps != 0 || tailFinalGroup != 1 {
+		t.Fatalf("after Latin-ending TypeText: remaps=%d finalGroup=%d, want remaps=0 finalGroup=1", tailRemaps, tailFinalGroup)
+	}
+	var gotTail strings.Builder
+	for _, sym := range tailSyms {
+		gotTail.WriteRune(decodeTypedSym(sym))
+	}
+	if gotTail.String() != tailInput {
+		t.Fatalf("typed tail text = %q, want %q", gotTail.String(), tailInput)
 	}
 }

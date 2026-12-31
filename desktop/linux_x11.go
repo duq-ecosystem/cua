@@ -27,16 +27,17 @@ type keyBinding struct {
 
 const (
 	maxX11ScratchPoolSize     = 32
-	x11ScratchReuseDrainDelay = 15 * time.Millisecond
+	x11ScratchReuseDrainDelay = 35 * time.Millisecond
 	x11FocusWaitTimeout       = 400 * time.Millisecond
 	x11FocusPollInterval      = 10 * time.Millisecond
 	maxX11TreeDepth           = 16
 	maxX11KBGroups            = 4
 
-	xkbExtensionName   = "XKEYBOARD"
-	xkbReqUseExtension = 0
-	xkbReqGetState     = 4
-	xkbUseCoreKbd      = 0x0100
+	xkbExtensionName     = "XKEYBOARD"
+	xkbReqUseExtension   = 0
+	xkbReqGetState       = 4
+	xkbReqLatchLockState = 5
+	xkbUseCoreKbd        = 0x0100
 )
 
 type x11ScratchPool struct {
@@ -269,6 +270,30 @@ func (b *linuxX11Backend) activeXKBGroupLocked() int {
 		return 0
 	}
 	return group
+}
+
+func (b *linuxX11Backend) lockXKBGroupLocked(group int) {
+	if !b.hasXKB || b.conn == nil || group < 0 || group >= maxX11KBGroups {
+		return
+	}
+	req := []byte{
+		b.xkbOpcode,
+		xkbReqLatchLockState,
+		4, 0, // length in 4-byte units (16 bytes)
+		byte(xkbUseCoreKbd & 0xff), byte(xkbUseCoreKbd >> 8),
+		0,           // affectModLocks
+		0,           // modLocks
+		1,           // lockGroup
+		byte(group), // groupLock
+		0,           // affectModLatches
+		0,           // modLatches
+		0,           // pad
+		0,           // latchGroup
+		0, 0,        // groupLatch
+	}
+	cookie := b.conn.NewCookie(false, false)
+	b.conn.NewRequest(req, cookie)
+	b.conn.Sync()
 }
 
 func (b *linuxX11Backend) ewmhAtoms() ewmhFilterAtoms {
@@ -1052,21 +1077,59 @@ func (b *linuxX11Backend) TypeText(ctx context.Context, text string) error {
 		return err
 	}
 
-	group := b.activeXKBGroupLocked()
+	origGroup := b.activeXKBGroupLocked()
+	curGroup := origGroup
+	defer func() {
+		if curGroup != origGroup && b.conn != nil {
+			b.lockXKBGroupLocked(origGroup)
+		}
+	}()
+
 	for _, sym := range textToKeysyms(text) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		binding, err := b.resolveKeysymLocked(ctx, xproto.Keysym(sym), group, false)
-		if err != nil {
-			return err
+		xSym := xproto.Keysym(sym)
+		var (
+			binding keyBinding
+			ok      bool
+		)
+		if curGroup >= 0 && curGroup < len(b.groupMaps) {
+			binding, ok = b.groupMaps[curGroup][xSym]
 		}
-		if err := b.tapKeyLocked(group, nil, binding); err != nil {
+		if !ok && b.hasXKB {
+			if targetGroup, otherBinding, found := b.findKeysymInOtherGroupsLocked(xSym, curGroup); found {
+				b.lockXKBGroupLocked(targetGroup)
+				curGroup = targetGroup
+				binding = otherBinding
+				ok = true
+			}
+		}
+		if !ok {
+			var err error
+			binding, err = b.resolveKeysymLocked(ctx, xSym, curGroup, false)
+			if err != nil {
+				return err
+			}
+		}
+		if err := b.tapKeyLocked(curGroup, nil, binding); err != nil {
 			return err
 		}
 	}
 	b.conn.Sync()
 	return nil
+}
+
+func (b *linuxX11Backend) findKeysymInOtherGroupsLocked(sym xproto.Keysym, skipGroup int) (int, keyBinding, bool) {
+	for g, gm := range b.groupMaps {
+		if g == skipGroup {
+			continue
+		}
+		if binding, ok := gm[sym]; ok {
+			return g, binding, true
+		}
+	}
+	return 0, keyBinding{}, false
 }
 
 func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
@@ -1244,14 +1307,10 @@ func buildX11Keymaps(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Ke
 			col0 := g * 2
 			col1 := col0 + 1
 			if col0 < perKC && row[col0] != 0 {
-				if _, exists := groups[g][row[col0]]; !exists {
-					groups[g][row[col0]] = keyBinding{keycode: xproto.Keycode(kc), shift: false}
-				}
+				registerGroupBinding(groups[g], row[col0], keyBinding{keycode: xproto.Keycode(kc), shift: false})
 			}
 			if col1 < perKC && row[col1] != 0 {
-				if _, exists := groups[g][row[col1]]; !exists {
-					groups[g][row[col1]] = keyBinding{keycode: xproto.Keycode(kc), shift: true}
-				}
+				registerGroupBinding(groups[g], row[col1], keyBinding{keycode: xproto.Keycode(kc), shift: true})
 			}
 		}
 	}
@@ -1274,6 +1333,49 @@ func buildX11Keymaps(minKC, maxKC xproto.Keycode, perKC int, keysyms []xproto.Ke
 		kcToSym:  make(map[xproto.Keycode]xproto.Keysym, len(pool)),
 		modified: make(map[xproto.Keycode]bool, len(pool)),
 	}
+}
+
+func registerGroupBinding(groupMap map[xproto.Keysym]keyBinding, sym xproto.Keysym, binding keyBinding) {
+	if sym == 0 {
+		return
+	}
+	if _, exists := groupMap[sym]; !exists {
+		groupMap[sym] = binding
+	}
+	if uSym, ok := legacyX11KeysymToUnicode(sym); ok {
+		if _, exists := groupMap[uSym]; !exists {
+			groupMap[uSym] = binding
+		}
+	}
+}
+
+// legacyX11KeysymToUnicode translates legacy X11 Cyrillic keysyms (0x06a1..0x06ff from X11/keysymdef.h)
+// into 0x01000000|rune Unicode keysyms produced by runeToKeysym so static XKB group maps hit directly.
+func legacyX11KeysymToUnicode(sym xproto.Keysym) (xproto.Keysym, bool) {
+	if sym < 0x06a1 || sym > 0x06ff {
+		return 0, false
+	}
+	table := [0x06ff - 0x06a1 + 1]rune{
+		// 0x06a1..0x06af: Serbian/Macedonian/Ukrainian/Belarusian lowercase + XK_Cyrillic_io (0x06a3)
+		'\u0452', '\u0453', 'ё', '\u0454', '\u0455', '\u0456', '\u0457', '\u0458',
+		'\u0459', '\u045a', '\u045b', '\u045c', '\u0491', '\u045e', '\u045f',
+		// 0x06b0: XK_numerosign
+		'№',
+		// 0x06b1..0x06bf: Serbian/Macedonian/Ukrainian/Belarusian uppercase + XK_Cyrillic_IO (0x06b3)
+		'\u0402', '\u0403', 'Ё', '\u0404', '\u0405', '\u0406', '\u0407', '\u0408',
+		'\u0409', '\u040a', '\u040b', '\u040c', '\u0490', '\u040e', '\u040f',
+		// 0x06c0..0x06df: KOI8-R lowercase XK_Cyrillic_yu..XK_Cyrillic_hardsign
+		'ю', 'а', 'б', 'ц', 'д', 'е', 'ф', 'г', 'х', 'и', 'й', 'к', 'л', 'м', 'н', 'о',
+		'п', 'я', 'р', 'с', 'т', 'у', 'ж', 'в', 'ь', 'ы', 'з', 'ш', 'э', 'щ', 'ч', 'ъ',
+		// 0x06e0..0x06ff: KOI8-R uppercase XK_Cyrillic_YU..XK_Cyrillic_HARDSIGN
+		'Ю', 'А', 'Б', 'Ц', 'Д', 'Е', 'Ф', 'Г', 'Х', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О',
+		'П', 'Я', 'Р', 'С', 'Т', 'У', 'Ж', 'В', 'Ь', 'Ы', 'З', 'Ш', 'Э', 'Щ', 'Ч', 'Ъ',
+	}
+	r := table[sym-0x06a1]
+	if r == 0 {
+		return 0, false
+	}
+	return xproto.Keysym(runeToKeysym(r)), true
 }
 
 func (p *x11ScratchPool) resolve(
