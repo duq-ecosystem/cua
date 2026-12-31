@@ -1098,7 +1098,11 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 		modCodes = append(modCodes, mb.keycode)
 	}
 
-	targetBinding, err := b.resolveKeysymLocked(ctx, xproto.Keysym(targetSym), group, len(modSyms) > 0)
+	resolveGroup := group
+	if hasAcceleratorModifier(modSyms) && targetSym >= 0x20 && targetSym <= 0x7e {
+		resolveGroup = 0
+	}
+	targetBinding, err := b.resolveKeysymLocked(ctx, xproto.Keysym(targetSym), resolveGroup, len(modSyms) > 0)
 	if err != nil {
 		return err
 	}
@@ -1108,6 +1112,16 @@ func (b *linuxX11Backend) PressKey(ctx context.Context, key string) error {
 	}
 	b.conn.Sync()
 	return nil
+}
+
+func hasAcceleratorModifier(modSyms []uint32) bool {
+	for _, ms := range modSyms {
+		switch ms {
+		case keysymControlL, keysymAltL, keysymSuperL:
+			return true
+		}
+	}
+	return false
 }
 
 const x11PointerButtonsMask = uint16(

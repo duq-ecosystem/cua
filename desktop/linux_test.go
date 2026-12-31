@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1258,6 +1259,11 @@ type fakeX11Win struct {
 	states          []xproto.Atom
 }
 
+type fakeX11KeyEvent struct {
+	keycode xproto.Keycode
+	press   bool
+}
+
 type fakeX11WireServer struct {
 	mu               sync.Mutex
 	root             xproto.Window
@@ -1274,6 +1280,7 @@ type fakeX11WireServer struct {
 	nextAtom         xproto.Atom
 	shiftPressed     bool
 	typedKeysyms     []xproto.Keysym
+	keyEvents        []fakeX11KeyEvent
 	lastActiveSource uint32
 	pointerX         int
 	pointerY         int
@@ -1717,6 +1724,12 @@ func (s *fakeX11WireServer) serve(conn net.Conn) {
 				case xproto.ButtonPress:
 					s.clickedPoints = append(s.clickedPoints, image.Pt(s.pointerX, s.pointerY))
 				default:
+					if evType == xproto.KeyPress || evType == xproto.KeyRelease {
+						s.keyEvents = append(s.keyEvents, fakeX11KeyEvent{
+							keycode: xproto.Keycode(kc),
+							press:   evType == xproto.KeyPress,
+						})
+					}
 					base := (kc - int(s.minKC)) * s.perKC
 					if base >= 0 && base+s.perKC <= len(s.keymap) {
 						col := int(s.activeXKBGroup) * 2
@@ -3182,5 +3195,130 @@ func TestATSPIGetAttributesWakesLazyChromiumRootViewWebContents(t *testing.T) {
 	}
 	if got := emptyRootView.attrCalls.Load(); got != 1 {
 		t.Fatalf("expected emptyRootView probed once, got %d", got)
+	}
+}
+
+func TestX11RussianGroupAcceleratorPunctuationVsTypeText(t *testing.T) {
+	t.Parallel()
+
+	const (
+		minKC    = xproto.Keycode(8)
+		maxKC    = xproto.Keycode(70)
+		perKC    = 4
+		kcCtrlL  = xproto.Keycode(37)
+		kcShiftL = xproto.Keycode(50)
+		kcComma  = xproto.Keycode(59)
+		kcPeriod = xproto.Keycode(60)
+		kcSlash  = xproto.Keycode(61)
+		kcAltL   = xproto.Keycode(64)
+		kcSuperL = xproto.Keycode(65)
+	)
+	keymap := make([]xproto.Keysym, (int(maxKC)-int(minKC)+1)*perKC)
+	setRow := func(kc xproto.Keycode, g0, g0Shift, g1, g1Shift xproto.Keysym) {
+		base := (int(kc) - int(minKC)) * perKC
+		keymap[base+0] = g0
+		keymap[base+1] = g0Shift
+		keymap[base+2] = g1
+		keymap[base+3] = g1Shift
+	}
+	setRow(kcCtrlL, keysymControlL, 0, keysymControlL, 0)
+	setRow(kcShiftL, keysymShiftL, 0, keysymShiftL, 0)
+	setRow(kcAltL, keysymAltL, 0, keysymAltL, 0)
+	setRow(kcSuperL, keysymSuperL, 0, keysymSuperL, 0)
+	// Real Ubuntu en+ru (ЙЦУКЕН) punctuation rows:
+	// keycode 59 = comma less Cyrillic_be Cyrillic_BE
+	// keycode 60 = period greater Cyrillic_yu Cyrillic_YU
+	// keycode 61 = slash question period comma
+	setRow(kcComma, ',', '<', 0x06c2, 0x06e2)
+	setRow(kcPeriod, '.', '>', 0x06c0, 0x06e0)
+	setRow(kcSlash, '/', '?', '.', ',')
+
+	srv := &fakeX11WireServer{
+		root:           0x1,
+		minKC:          minKC,
+		maxKC:          maxKC,
+		perKC:          perKC,
+		keymap:         keymap,
+		activeXKBGroup: 1, // Russian layout active!
+	}
+	b := startFakeX11WireServer(t, srv)
+	t.Cleanup(func() { _ = b.Close() })
+
+	takeEvents := func() []fakeX11KeyEvent {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		out := slices.Clone(srv.keyEvents)
+		srv.keyEvents = nil
+		return out
+	}
+
+	ctx := context.Background()
+
+	// 1. Control+comma under active Russian group 1 must press physical Group 0 keycode 59 without Shift_L.
+	if err := b.PressKey(ctx, "Control+comma"); err != nil {
+		t.Fatalf("PressKey(Control+comma): %v", err)
+	}
+	wantCtrlComma := []fakeX11KeyEvent{
+		{keycode: kcCtrlL, press: true},
+		{keycode: kcComma, press: true},
+		{keycode: kcComma, press: false},
+		{keycode: kcCtrlL, press: false},
+	}
+	if got := takeEvents(); !slices.Equal(got, wantCtrlComma) {
+		t.Fatalf("PressKey(Control+comma) events = %+v, want %+v (no Shift_L / kcSlash)", got, wantCtrlComma)
+	}
+
+	// 2. Control+period under active Russian group 1 must press physical Group 0 keycode 60, not keycode 61.
+	if err := b.PressKey(ctx, "Control+period"); err != nil {
+		t.Fatalf("PressKey(Control+period): %v", err)
+	}
+	wantCtrlPeriod := []fakeX11KeyEvent{
+		{keycode: kcCtrlL, press: true},
+		{keycode: kcPeriod, press: true},
+		{keycode: kcPeriod, press: false},
+		{keycode: kcCtrlL, press: false},
+	}
+	if got := takeEvents(); !slices.Equal(got, wantCtrlPeriod) {
+		t.Fatalf("PressKey(Control+period) events = %+v, want %+v", got, wantCtrlPeriod)
+	}
+
+	// 3. Alt+slash and Super+comma also resolve through Group 0 physical keycodes without phantom Shift.
+	if err := b.PressKey(ctx, "Alt+slash"); err != nil {
+		t.Fatalf("PressKey(Alt+slash): %v", err)
+	}
+	wantAltSlash := []fakeX11KeyEvent{
+		{keycode: kcAltL, press: true},
+		{keycode: kcSlash, press: true},
+		{keycode: kcSlash, press: false},
+		{keycode: kcAltL, press: false},
+	}
+	if got := takeEvents(); !slices.Equal(got, wantAltSlash) {
+		t.Fatalf("PressKey(Alt+slash) events = %+v, want %+v", got, wantAltSlash)
+	}
+	if err := b.PressKey(ctx, "Super+comma"); err != nil {
+		t.Fatalf("PressKey(Super+comma): %v", err)
+	}
+	wantSuperComma := []fakeX11KeyEvent{
+		{keycode: kcSuperL, press: true},
+		{keycode: kcComma, press: true},
+		{keycode: kcComma, press: false},
+		{keycode: kcSuperL, press: false},
+	}
+	if got := takeEvents(); !slices.Equal(got, wantSuperComma) {
+		t.Fatalf("PressKey(Super+comma) events = %+v, want %+v", got, wantSuperComma)
+	}
+
+	// 4. TypeText(",") under active Russian group 1 must still type a Russian comma via Shift_L + keycode 61.
+	if err := b.TypeText(ctx, ","); err != nil {
+		t.Fatalf("TypeText(\",\"): %v", err)
+	}
+	wantTypeComma := []fakeX11KeyEvent{
+		{keycode: kcShiftL, press: true},
+		{keycode: kcSlash, press: true},
+		{keycode: kcSlash, press: false},
+		{keycode: kcShiftL, press: false},
+	}
+	if got := takeEvents(); !slices.Equal(got, wantTypeComma) {
+		t.Fatalf("TypeText(\",\") events = %+v, want %+v", got, wantTypeComma)
 	}
 }
